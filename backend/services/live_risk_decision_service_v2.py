@@ -56,12 +56,37 @@ class LiveRiskDecisionServiceV2:
         allowed_symbols: list[str],
         request_id: str = "",
         metadata: dict[str, Any] | None = None,
+        reference_price: float | None = None,
+        live_limits: Any = None,
+        limits_lock: dict[str, Any] | None = None,
+        user_config: dict[str, Any] | None = None,
+        live_order_id: str | None = None,
+        enforce_live_limits: bool = False,
     ) -> dict[str, Any]:
+        """Per-order checks, then, when enforce_live_limits, the cumulative live limits (services/live_limits_v2.py).
+
+        Live limits need live_limits (a LiveLimitsServiceV2) and a held limits_lock; either missing blocks the order.
+        """
         checks = [
             {"name": "positive_notional", "passed": float(notional_usd) > 0, "reason": "order notional must be positive"},
             {"name": "max_notional", "passed": float(notional_usd) <= float(max_notional_usd), "reason": "order exceeds live max notional"},
             {"name": "symbol_allowlist", "passed": str(symbol).upper().strip() in {item.upper().strip() for item in allowed_symbols}, "reason": "symbol is not allowed for live trading"},
         ]
+        metadata = dict(metadata or {})
+        if reference_price is not None:
+            metadata["reference_price"] = float(reference_price)
+        if enforce_live_limits:
+            checks.append(await self._live_limits_check(
+                user_id=user_id,
+                symbol=symbol,
+                side=side,
+                notional_usd=notional_usd,
+                live_limits=live_limits,
+                limits_lock=limits_lock,
+                user_config=user_config,
+                live_order_id=live_order_id,
+                metadata=metadata,
+            ))
         return await self.decide(
             user_id=user_id,
             symbol=symbol,
@@ -71,3 +96,34 @@ class LiveRiskDecisionServiceV2:
             request_id=request_id,
             metadata=metadata,
         )
+
+    @staticmethod
+    async def _live_limits_check(
+        *,
+        user_id: str,
+        symbol: str,
+        side: str,
+        notional_usd: float,
+        live_limits: Any,
+        limits_lock: dict[str, Any] | None,
+        user_config: dict[str, Any] | None,
+        live_order_id: str | None,
+        metadata: dict[str, Any],
+    ) -> dict[str, Any]:
+        if live_limits is None:
+            return {"name": "live_limits", "passed": False, "reason": "live limits are not configured for this order"}
+        if not (limits_lock and limits_lock.get("acquired")):
+            return {"name": "live_limits", "passed": False, "reason": "another live order for this member is being checked; try again"}
+        result = await live_limits.check(
+            user_id,
+            symbol,
+            side,
+            notional_usd,
+            datetime.now(UTC),
+            user_config=user_config,
+            exclude_order_id=live_order_id,
+        )
+        metadata["live_limits"] = result.to_dict()
+        if result.allowed:
+            return {"name": "live_limits", "passed": True, "reason": "within the cumulative live limits"}
+        return {"name": "live_limits", "passed": False, "reason": f"live limits breached: {', '.join(result.breached)}", "breached": list(result.breached)}

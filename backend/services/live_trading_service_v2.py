@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -14,6 +15,7 @@ from services.live_approval_challenge_service_v2 import (
     LiveApprovalChallengeServiceV2,
 )
 from services.live_fill_recorder_v2 import ExchangeFill, LiveFillRecorderV2, LiveLedgerError, symbol_currencies
+from services.live_limits_v2 import LiveLimitsServiceV2
 from services.live_manual_order_lifecycle_service_v2 import (
     LiveManualOrderLifecycleServiceV2,
 )
@@ -38,7 +40,8 @@ class LiveTradingServiceV2:
     - signed approval challenges, verified and consumed here for every
       non-dry-run order before the gate runs;
     - live order lifecycle state transitions;
-    - persisted live risk decisions;
+    - persisted live risk decisions, including the cumulative live limits, checked under the member's
+      live_limits lock, which is held until the order is submitted and its fill booked, or until it fails;
     - pre-submit safety checks;
     - post-submit reconciliation requirements;
     - hash-chained live audit records.
@@ -51,12 +54,19 @@ class LiveTradingServiceV2:
         db,
         adapter: CoinbaseLiveExecutionAdapterV2 | None = None,
         gate: LiveTradingGateV2 | None = None,
+        bid_for: Callable[[str], Awaitable[float]] | None = None,
     ):
         self.db = db
         self.adapter = adapter or CoinbaseLiveExecutionAdapterV2()
         self.gate = gate or LiveTradingGateV2()
         self.audits = LiveOrderAuditServiceV2(db)
         self.lifecycle = LiveManualOrderLifecycleServiceV2(db)
+        self.limits = LiveLimitsServiceV2(db, bid_for or self.exchange_bid)
+
+    async def exchange_bid(self, symbol: str) -> float:
+        """The exchange's current bid, which marks open live positions for the daily loss limit."""
+        ticker = await self.adapter.get_product_ticker(symbol)
+        return float(ticker.get("bid") or 0.0)
 
     @staticmethod
     def utc_now() -> str:
@@ -193,6 +203,7 @@ class LiveTradingServiceV2:
             notional_usd=notional_usd,
             base_units=base_units,
             client_order_id=client_order_id,
+            dry_run=dry_run,
         )
         live_order_id = lifecycle_order["order_id"]
         order_fields = {
@@ -244,6 +255,47 @@ class LiveTradingServiceV2:
         )
         await self.lifecycle.gate_checked(live_order_id, gate)
 
+        # Two orders of one member are limit-checked one after the other: the lock is held from the limit check
+        # until the order is submitted and booked, or fails, so the second sees the first's fill or pending notional.
+        limits_lock = await self.limits.acquire_lock(user_id) if not dry_run else None
+        try:
+            return await self._risk_check_and_submit(
+                user_id=user_id,
+                symbol=symbol,
+                side=side,
+                notional_usd=notional_usd,
+                base_units=base_units,
+                reference_price=reference_price,
+                approval_token=approval_token,
+                dry_run=dry_run,
+                user_config=user_config,
+                client_order_id=client_order_id,
+                live_order_id=live_order_id,
+                order_fields=order_fields,
+                gate=gate,
+                limits_lock=limits_lock,
+            )
+        finally:
+            await self.limits.release_lock(limits_lock)
+
+    async def _risk_check_and_submit(
+        self,
+        *,
+        user_id: str,
+        symbol: str,
+        side: str,
+        notional_usd: float,
+        base_units: float | None,
+        reference_price: float | None,
+        approval_token: str | None,
+        dry_run: bool,
+        user_config: dict[str, Any],
+        client_order_id: str,
+        live_order_id: str,
+        order_fields: dict[str, Any],
+        gate: dict[str, Any],
+        limits_lock: dict[str, Any] | None,
+    ) -> dict[str, Any]:
         risk_decision = await self.lifecycle.risk_checked(
             user_id=user_id,
             symbol=symbol,
@@ -252,6 +304,9 @@ class LiveTradingServiceV2:
             user_config=user_config,
             live_order_id=live_order_id,
             dry_run=dry_run,
+            reference_price=reference_price,
+            limits=self.limits,
+            limits_lock=limits_lock,
         )
 
         audit = await self._audit(

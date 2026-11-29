@@ -32,7 +32,13 @@ class ExecutionControlV2:
         return f"{user_id}:{symbol}:{side}:{strategy}:{timeframe}:{decision_candle_close}"
 
     async def acquire_lock(self, user_id: str, symbol: str, side: str) -> dict[str, Any]:
-        key = f"{user_id}:{symbol}:{side}"
+        return await self.acquire_key_lock(f"{user_id}:{symbol}:{side}", fields={"user_id": user_id, "symbol": symbol, "side": side})
+
+    async def acquire_key_lock(self, key: str, fields: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Take the execution lock named key for lock_ttl_seconds. Does not wait.
+
+        The result's token identifies this holder, so release_key_lock never removes a later holder's lock.
+        """
         now = self.utc_now()
         now_iso = now.isoformat()
         expires_at = now + timedelta(seconds=self.lock_ttl_seconds)
@@ -49,10 +55,8 @@ class ExecutionControlV2:
                 },
                 {
                     "$set": {
+                        **(fields or {}),
                         "key": key,
-                        "user_id": user_id,
-                        "symbol": symbol,
-                        "side": side,
                         "expires_at": expires_at_iso,
                         "updated_at": now_iso,
                     },
@@ -71,7 +75,11 @@ class ExecutionControlV2:
         if acquired.get("updated_at") != now_iso:
             return {"acquired": False, "key": key, "reason": "execution lock active"}
 
-        return {"acquired": True, "key": key, "expires_at": expires_at_iso}
+        return {"acquired": True, "key": key, "expires_at": expires_at_iso, "token": now_iso}
+
+    async def release_key_lock(self, key: str, token: str) -> None:
+        """Release a lock taken by acquire_key_lock, only if this holder still owns it."""
+        await self.db.execution_locks.delete_one({"key": key, "updated_at": token})
 
     async def release_lock(self, key: str) -> None:
         await self.db.execution_locks.delete_one({"key": key})

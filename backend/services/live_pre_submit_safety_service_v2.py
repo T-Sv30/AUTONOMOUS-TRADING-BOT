@@ -34,9 +34,21 @@ class LivePreSubmitSafetyServiceV2:
         except ValueError:
             return 300
 
-    async def halt_record(self, user_id: str) -> dict[str, Any] | None:
+    async def halt_record(self, user_id: str, now: datetime | None = None) -> dict[str, Any] | None:
+        """The newest active halt that blocks this member's orders.
+
+        A halt whose expires_at has passed counts as released here, the order gate, though it stays active for
+        display. expires_at is an ISO-8601 UTC string like created_at, so the query compares it as a string.
+        """
+        now_iso = (now or self.utc_now()).astimezone(UTC).isoformat()
         return await self.db.live_halts.find_one(
-            {"$or": [{"scope": "global"}, {"scope": "user", "user_id": user_id}], "active": True},
+            {
+                "$and": [
+                    {"$or": [{"scope": "global"}, {"scope": "user", "user_id": user_id}]},
+                    {"$or": [{"expires_at": {"$exists": False}}, {"expires_at": None}, {"expires_at": {"$gt": now_iso}}]},
+                ],
+                "active": True,
+            },
             {"_id": 0},
             sort=[("created_at", -1)],
         )
@@ -98,8 +110,13 @@ class LivePreSubmitSafetyServiceV2:
 
     HALT_SCOPES = ("user", "global")
 
-    async def create_halt(self, *, user_id: str | None, scope: str, reason: str, created_by: str = "system") -> dict[str, Any]:
+    async def create_halt(
+        self, *, user_id: str | None, scope: str, reason: str, created_by: str = "system", expires_at: str | None = None
+    ) -> dict[str, Any]:
+        """Insert an active halt. With expires_at (an ISO-8601 UTC string), the order gate stops honoring it at that time."""
         record = {"scope": scope, "user_id": user_id, "reason": reason, "active": True, "created_by": created_by, "created_at": self.utc_now().isoformat()}
+        if expires_at is not None:
+            record["expires_at"] = expires_at
         await self.db.live_halts.insert_one(dict(record))  # copy: insert_one adds an ObjectId _id that breaks JSON responses
         return record
 

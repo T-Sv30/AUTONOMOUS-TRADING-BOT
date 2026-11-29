@@ -33,7 +33,10 @@ class LiveManualOrderLifecycleServiceV2:
     def max_notional(user_config: dict[str, Any]) -> float:
         return float(user_config.get("live_max_order_notional_usd") or user_config.get("max_live_order_notional_usd") or 10.0)
 
-    async def begin(self, *, user_id: str, symbol: str, side: str, notional_usd: float, base_units: float | None, client_order_id: str) -> dict[str, Any]:
+    async def begin(
+        self, *, user_id: str, symbol: str, side: str, notional_usd: float, base_units: float | None, client_order_id: str, dry_run: bool = False
+    ) -> dict[str, Any]:
+        # dry_run is recorded so the orders-per-day limit leaves previews out; an order without it counts as live.
         return await self.states.create_order(
             user_id=user_id,
             symbol=symbol,
@@ -41,6 +44,7 @@ class LiveManualOrderLifecycleServiceV2:
             notional_usd=notional_usd,
             base_units=base_units,
             client_order_id=client_order_id,
+            metadata={"dry_run": bool(dry_run)},
         )
 
     async def gate_checked(self, live_order_id: str, gate: dict[str, Any]) -> dict[str, Any]:
@@ -51,7 +55,23 @@ class LiveManualOrderLifecycleServiceV2:
             metadata={"gate_allowed": bool(gate.get("allowed")), "gate": gate},
         )
 
-    async def risk_checked(self, *, user_id: str, symbol: str, side: str, notional_usd: float, user_config: dict[str, Any], live_order_id: str, dry_run: bool) -> dict[str, Any]:
+    async def risk_checked(
+        self,
+        *,
+        user_id: str,
+        symbol: str,
+        side: str,
+        notional_usd: float,
+        user_config: dict[str, Any],
+        live_order_id: str,
+        dry_run: bool,
+        reference_price: float | None = None,
+        limits: Any = None,
+        limits_lock: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Persist the risk decision. A non-dry-run order is also checked against the cumulative live limits,
+        which need limits (a LiveLimitsServiceV2) and the member's held live_limits lock; without them it is blocked.
+        """
         decision = await self.risk.allow_basic_manual_order(
             user_id=user_id,
             symbol=symbol,
@@ -60,6 +80,12 @@ class LiveManualOrderLifecycleServiceV2:
             max_notional_usd=self.max_notional(user_config),
             allowed_symbols=self.allowed_symbols(user_config),
             metadata={"live_order_id": live_order_id, "dry_run": dry_run},
+            reference_price=reference_price,
+            live_limits=limits,
+            limits_lock=limits_lock,
+            user_config=user_config,
+            live_order_id=live_order_id,
+            enforce_live_limits=not dry_run,
         )
         await self.states.transition(
             order_id=live_order_id,

@@ -29,6 +29,12 @@ NUMERIC_SETTINGS: dict[str, NumericSetting] = {
     "RISK_METRICS_RETENTION_DAYS": NumericSetting(int, 30, 1, 3650),
     "ACCESS_TOKEN_MINUTES": NumericSetting(int, 15, 5, 60),
     "REFRESH_TOKEN_DAYS": NumericSetting(int, 14, 1, 30),
+    # Operator caps on cumulative live limits; a member may set lower values, never higher (services/live_limits_v2.py).
+    "LIVE_MAX_DAILY_LOSS_USD": NumericSetting(float, 10.0, 0.01, 10000),
+    "LIVE_MAX_DAILY_NOTIONAL_USD": NumericSetting(float, 50.0, 1, 100000),
+    "LIVE_MAX_OPEN_EXPOSURE_USD": NumericSetting(float, 50.0, 1, 100000),
+    "LIVE_MAX_ORDERS_PER_DAY": NumericSetting(int, 20, 1, 1000),
+    "LIVE_MAX_OPEN_ORDERS": NumericSetting(int, 1, 1, 20),
 }
 
 
