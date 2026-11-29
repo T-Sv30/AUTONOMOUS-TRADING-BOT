@@ -26,7 +26,7 @@ import pytest
 from auth_helpers import signup_member
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
-from fastapi.routing import APIRoute
+from fastapi.routing import APIRoute, iter_route_contexts
 
 import api_routes_v3
 from api_exchange_key_routes_v2 import get_exchange_credential_service
@@ -341,8 +341,10 @@ def dependency_calls(dependant) -> set:
 
 def test_every_authenticated_route_is_classified():
     authenticated = set()
-    for route in create_app().routes:
-        if isinstance(route, APIRoute) and get_current_user in dependency_calls(route.dependant):
+    # FastAPI includes routers lazily: app.routes holds the included routers, and iter_route_contexts
+    # yields each of their routes with its full path and dependency tree.
+    for route in iter_route_contexts(create_app().routes):
+        if isinstance(route.original_route, APIRoute) and get_current_user in dependency_calls(route.dependant):
             authenticated |= {(method, route.path) for method in route.methods - {"HEAD", "OPTIONS"}}
 
     tables = {"USER_SCOPED": USER_SCOPED, "ADMIN_ONLY": ADMIN_ONLY, "NOT_USER_DATA": NOT_USER_DATA}
