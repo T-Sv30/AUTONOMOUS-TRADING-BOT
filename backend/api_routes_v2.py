@@ -20,6 +20,7 @@ from auth_core import (
 )
 from services.advanced_risk_manager import AdvancedRiskManager
 from services.api_errors_v2 import error_envelope, request_id_from
+from services.client_ip_v2 import client_ip
 from services.market_data_service import MarketDataService
 from services.paper_execution_adapter_v2 import PaperExecutionAdapterV2
 from services.portfolio_service_v2 import FILLED_STATUSES, PortfolioServiceV2
@@ -63,11 +64,6 @@ class BotConfigUpdate(BaseModel):
 
 def portfolio() -> PortfolioServiceV2:
     return PortfolioServiceV2(db)
-
-
-def client_ip(request: Request) -> str:
-    # The socket peer only. X-Forwarded-For is not trusted until the proxy work in a later milestone.
-    return request.client.host if request.client else "unknown"
 
 
 @api_router.post("/auth/signup", response_model=TokenResponse)

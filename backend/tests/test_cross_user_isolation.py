@@ -284,6 +284,7 @@ ADMIN_ONLY = [
     AdminOnly("POST", "/api/admin/members/{user_id}/reinstate"),
     AdminOnly("POST", "/api/admin/members/{user_id}/roles", {"add": [], "remove": []}),
     AdminOnly("GET", "/api/admin/audit"),
+    AdminOnly("GET", "/api/admin/client-ip"),
     # Operator-key prefixes: ScopeEnforcementMiddlewareV2 (OPERATOR_KEY_PREFIXES).
     AdminOnly("POST", "/api/live-readonly/snapshot", SYMBOLS_BODY),
     AdminOnly("GET", "/api/live-readonly/status"),

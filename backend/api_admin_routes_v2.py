@@ -1,13 +1,15 @@
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
 from app_state import db
 from auth_core import get_current_user
 from services.authorization_v2 import is_admin
+from services.client_ip_v2 import client_ip, proxy_resolution_ok
 from services.invite_service_v2 import InviteServiceV2
 from services.member_admin_service_v2 import MemberAdminServiceV2
+from services.settings_v2 import SETTINGS
 
 router = APIRouter(prefix="/api/admin")
 
@@ -82,3 +84,20 @@ async def set_member_roles(user_id: str, body: RoleChange, admin: dict[str, Any]
 @router.get("/audit")
 async def list_audit(limit: int = Query(100, ge=1, le=500), admin: dict[str, Any] = Depends(require_admin)):
     return {"audit": await MemberAdminServiceV2(db).list_audit(limit)}
+
+
+@router.get("/client-ip")
+async def client_ip_resolution(request: Request, admin: dict[str, Any] = Depends(require_admin)):
+    """What the server believes this request's address is, for checking TRUSTED_PROXY_IPS after a deploy.
+
+    Behind a proxy, `resolved` must be your own public IP. If it is the proxy's address, add the proxy's
+    range (the `peer` value) to TRUSTED_PROXY_IPS.
+    """
+    peer = request.client.host if request.client else None
+    return {
+        "peer": peer,
+        "x_forwarded_for": request.headers.get("x-forwarded-for"),
+        "resolved": client_ip(request),
+        "trusted_proxy_count": len(SETTINGS.trusted_proxy_ips),
+        "proxy_resolution_ok": proxy_resolution_ok(),
+    }

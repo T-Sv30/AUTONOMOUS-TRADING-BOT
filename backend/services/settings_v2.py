@@ -6,6 +6,7 @@ from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from services.client_ip_v2 import parse_trusted_proxies
 from services.env_numbers_v2 import env_number
 from services.market_data_service import resolve_market_data_source
 
@@ -24,6 +25,48 @@ def parse_kill_switch(value: str | None) -> bool:
     if value is None:
         return True
     return value.strip().lower() not in KILL_SWITCH_OFF_VALUES
+
+
+# Secrets that may come from a mounted file: NAME_FILE=/path sets NAME from the file's contents.
+FILE_BACKED_SECRETS = (
+    "JWT_SECRET",
+    "MONGO_URL",
+    "CREDENTIALS_PUBLIC_KEY_B64",
+    "CREDENTIALS_PRIVATE_KEY_B64",
+    "COINBASE_EXCHANGE_API_KEY",
+    "COINBASE_EXCHANGE_API_SECRET",
+    "COINBASE_EXCHANGE_PASSPHRASE",
+    "LIVE_APPROVAL_TOKEN",
+)
+
+
+def load_secret_files(environ=None) -> list[str]:
+    """Copy each NAME_FILE's contents into NAME, before settings are read.
+
+    It writes into the environment so the few modules that read a secret with os.getenv see it too.
+    Setting both NAME and NAME_FILE is an error, and so is a file that cannot be read. Errors name the
+    variable and the path, never the contents. Returns the names that were loaded.
+    """
+    environ = os.environ if environ is None else environ
+    loaded = []
+    for name in FILE_BACKED_SECRETS:
+        path = environ.get(f"{name}_FILE", "").strip()
+        if not path:
+            continue
+        try:
+            with open(path, encoding="utf-8") as handle:
+                value = handle.read().strip()
+        except OSError as exc:
+            raise ValueError(f"{name}_FILE points to {path!r}, which cannot be read ({exc.__class__.__name__})") from None
+        if not value:
+            raise ValueError(f"{name}_FILE points to {path!r}, which is empty")
+        current = environ.get(name, "").strip()
+        # Equal means an earlier call loaded this file; anything else is two conflicting sources.
+        if current and current != value:
+            raise ValueError(f"Set {name} or {name}_FILE, not both")
+        environ[name] = value
+        loaded.append(name)
+    return loaded
 
 
 class RuntimeRole(str, Enum):
@@ -62,6 +105,8 @@ class SettingsV2(BaseModel):
     credentials_private_key_b64: str = Field(default="", repr=False)
 
     jwt_secret: str = Field(default="", repr=False)
+    # Reverse proxies whose X-Forwarded-For is believed (IPs or CIDR ranges). Empty means trust no header.
+    trusted_proxy_ips: list[str] = Field(default_factory=list)
     # Access token lifetime is short; the refresh cookie keeps members signed in. Revocation is per user through token_version.
     access_token_minutes: int = Field(default=15, ge=5, le=60)
     refresh_token_days: int = Field(default=14, ge=1, le=30)
@@ -107,6 +152,7 @@ class SettingsV2(BaseModel):
     @classmethod
     def from_env(cls) -> "SettingsV2":
         global _jwt_expire_hours_warned
+        load_secret_files()
         if os.getenv("JWT_EXPIRE_HOURS", "").strip() and not _jwt_expire_hours_warned:
             _jwt_expire_hours_warned = True
             logger.warning("JWT_EXPIRE_HOURS is deprecated and ignored; set ACCESS_TOKEN_MINUTES (and REFRESH_TOKEN_DAYS) instead.")
@@ -126,6 +172,7 @@ class SettingsV2(BaseModel):
             access_token_minutes=env_number("ACCESS_TOKEN_MINUTES"),
             refresh_token_days=env_number("REFRESH_TOKEN_DAYS"),
             cors_origins=cls.parse_csv(os.getenv("CORS_ORIGINS", "http://localhost:3000")),
+            trusted_proxy_ips=cls.parse_csv(os.getenv("TRUSTED_PROXY_IPS", "")),
             mongo_url=os.getenv("MONGO_URL", "mongodb://localhost:27017"),
             db_name=os.getenv("DB_NAME", "trading_bot"),
             ops_admin_enabled=cls.env_bool("OPS_ADMIN_ENABLED", False),
@@ -148,6 +195,16 @@ class SettingsV2(BaseModel):
             live_order_timeout_seconds=env_number("LIVE_ORDER_TIMEOUT_SECONDS"),
             risk_metrics_retention_days=env_number("RISK_METRICS_RETENTION_DAYS"),
         )
+
+    @field_validator("trusted_proxy_ips")
+    @classmethod
+    def validate_trusted_proxy_ips(cls, values: list[str]) -> list[str]:
+        parse_trusted_proxies(values)
+        return values
+
+    @property
+    def trusted_proxy_networks(self):
+        return parse_trusted_proxies(self.trusted_proxy_ips)
 
     @field_validator("cors_origins")
     @classmethod
