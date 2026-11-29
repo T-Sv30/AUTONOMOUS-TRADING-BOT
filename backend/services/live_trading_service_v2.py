@@ -12,6 +12,7 @@ from services.live_approval_challenge_service_v2 import (
     LiveApprovalChallengeError,
     LiveApprovalChallengeServiceV2,
 )
+from services.live_fill_recorder_v2 import ExchangeFill, LiveFillRecorderV2, LiveLedgerError, symbol_currencies
 from services.live_manual_order_lifecycle_service_v2 import (
     LiveManualOrderLifecycleServiceV2,
 )
@@ -20,6 +21,9 @@ from services.live_order_state_service_v2 import LiveOrderState
 from services.live_submit_policy_v2 import LiveSubmitPolicyV2
 from services.live_trading_gate_v2 import LiveTradingGateV2
 from services.trading_mode_v2 import TradingModeService
+
+# Statuses after which an order's cumulative fill no longer changes.
+FINAL_FILL_STATUSES = ("filled", "canceled")
 
 
 class LiveTradingServiceV2:
@@ -352,12 +356,17 @@ class LiveTradingServiceV2:
             dry_run=dry_run,
         )
 
+        live_ledger = None
+        if not dry_run:
+            live_ledger = await self._record_live_fill(user_id=user_id, live_order_id=live_order_id, order=order)
+
         await self._audit(
             {
                 **audit,
                 "status": order.get("status"),
                 "order": order,
                 "reconciliation_requirement": reconciliation_requirement,
+                "live_ledger": live_ledger,
             }
         )
 
@@ -370,7 +379,75 @@ class LiveTradingServiceV2:
             "gate": gate,
             "risk_decision": risk_decision,
             "reconciliation_requirement": reconciliation_requirement,
+            "live_ledger": live_ledger,
         }
+
+    @staticmethod
+    def live_ledger_halt_reason(live_order_id: str) -> str:
+        return f"live ledger error {live_order_id}"
+
+    def exchange_fill_from_order(self, order: dict[str, Any]) -> ExchangeFill | None:
+        """The exchange trade behind a normalized live order response, or None when nothing is bookable yet.
+
+        An adapter that reports no per-trade id (Coinbase Exchange's order response) books the order's
+        cumulative fill once, under trade id "order:<exchange order id>", and only after the order is
+        final; until then the order is unresolved and blocks new live orders anyway.
+        """
+        units = float(order.get("base_units") or 0.0)
+        if units <= 0:
+            return None
+        trade_id = order.get("trade_id")
+        if not trade_id:
+            if order.get("status") not in FINAL_FILL_STATUSES:
+                return None
+            if order.get("order_id"):
+                trade_id = f"order:{order['order_id']}"
+            elif order.get("client_order_id"):
+                trade_id = f"client_order:{order['client_order_id']}"
+            else:
+                raise LiveLedgerError("filled live order carries no exchange or client order id")
+        symbol = str(order.get("symbol") or "")
+        quote_cost = float(order.get("notional_usd") or 0.0)
+        price = float(order.get("filled_price") or 0.0) or quote_cost / units
+        raw = order.get("raw_response") or {}
+        return ExchangeFill(
+            exchange=str(order.get("exchange") or order.get("execution_adapter") or getattr(self.adapter, "adapter_name", "") or ""),
+            trade_id=str(trade_id),
+            order_id=order.get("order_id"),
+            client_order_id=order.get("client_order_id"),
+            symbol=symbol,
+            side=str(order.get("side") or "").upper(),
+            price=price,
+            base_units=units,
+            quote_cost=quote_cost,
+            fee_usd=float(order.get("fee_usd") or 0.0),
+            fee_currency=str(order.get("fee_currency") or symbol_currencies(symbol)[1]),
+            filled_at=str(order.get("filled_at") or raw.get("done_at") or self.utc_now()),
+        )
+
+    async def _record_live_fill(self, *, user_id: str, live_order_id: str, order: dict[str, Any]) -> dict[str, Any]:
+        """Book a live order's fill in the member's live ledger. A fill that cannot be booked halts the member."""
+        try:
+            fill = self.exchange_fill_from_order(order)
+            if fill is None:
+                return {"status": "nothing_to_record"}
+            written = await LiveFillRecorderV2(self.db).record(user_id, fill, live_order_id)
+        except LiveLedgerError as exc:
+            halt = await self.lifecycle.pre_submit.create_halt(
+                user_id=user_id,
+                scope="user",
+                reason=self.live_ledger_halt_reason(live_order_id),
+                created_by="live_trading_service",
+            )
+            await AlertService(self.db).emit(
+                user_id,
+                "live_ledger_error",
+                "critical",
+                f"Live order {live_order_id} filled but its fill could not be booked; live orders are halted until it is reconciled",
+                {"live_order_id": live_order_id, "error": str(exc)},
+            )
+            return {"status": "halted", "error": str(exc), "halt": halt}
+        return {"status": "recorded" if written else "already_recorded", "trade_id": fill.trade_id, "entries": len(written or [])}
 
     @staticmethod
     def unknown_outcome_halt_reason(live_order_id: str) -> str:
@@ -430,6 +507,7 @@ class LiveTradingServiceV2:
             return {"success": False, "status": "submit_unknown", "live_order_id": live_order_id, "resolution": "lookup_failed", "error": str(exc)}
 
         reconciliation_requirement = None
+        live_ledger = None
         if exchange_order is None:
             order = None
             status = LiveOrderState.FAILED.value
@@ -451,6 +529,7 @@ class LiveTradingServiceV2:
                 await self.lifecycle.states.transition(order_id=live_order_id, next_state=status, reason="exchange reports order failed", metadata={"order": order})
             else:
                 reconciliation_requirement = await self.lifecycle.finalized_from_order(user_id=user_id, live_order_id=live_order_id, order=order, dry_run=False)
+                live_ledger = await self._record_live_fill(user_id=user_id, live_order_id=live_order_id, order=order)
 
         released = await self.lifecycle.pre_submit.release_halts(
             user_id=user_id,
@@ -458,7 +537,7 @@ class LiveTradingServiceV2:
             released_by=user_id,
             reason=self.unknown_outcome_halt_reason(live_order_id),
         )
-        await self._audit({**base_audit, "status": "submit_unknown_resolved", "resolved_status": status, "order": order})
+        await self._audit({**base_audit, "status": "submit_unknown_resolved", "resolved_status": status, "order": order, "live_ledger": live_ledger})
         return {
             "success": True,
             "status": status,
@@ -466,6 +545,7 @@ class LiveTradingServiceV2:
             "order": order,
             "released_halts": released,
             "reconciliation_requirement": reconciliation_requirement,
+            "live_ledger": live_ledger,
         }
 
     async def list_audits(self, user_id: str, limit: int = 100):

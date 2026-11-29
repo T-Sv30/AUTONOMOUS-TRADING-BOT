@@ -77,6 +77,14 @@ class MongoIndexServiceV2:
         await create(self.db.portfolio_state, [("user_id", 1)], unique=True, name="uniq_portfolio_state_user")
         await create(self.db.ledger_entries, [("user_id", 1), ("created_at", -1)], name="ledger_user_created")
         await create(self.db.ledger_entries, [("entry_id", 1)], unique=True, name="uniq_ledger_entry")
+        # One entry per event of one exchange trade in the live book: a replayed fill is never booked twice.
+        await create(
+            self.db.ledger_entries,
+            [("user_id", 1), ("book", 1), ("exchange", 1), ("trade_id", 1), ("event_type", 1)],
+            unique=True,
+            partialFilterExpression={"book": "live"},
+            name="uniq_live_fill_trade",
+        )
         await create(self.db.reconciliation_reports, [("user_id", 1), ("checked_at", -1)], name="reconciliation_user_checked")
         await create(self.db.live_readonly_reports, [("user_id", 1), ("snapshot.timestamp", -1)], name="live_readonly_user_timestamp")
         await create(self.db.live_readonly_reports, [("user_id", 1), ("checked_at", -1)], name="live_readonly_reports_checked")

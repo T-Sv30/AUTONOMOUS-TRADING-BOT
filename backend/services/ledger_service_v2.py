@@ -2,6 +2,23 @@ import hashlib
 from datetime import UTC, datetime
 from typing import Any
 
+from pymongo.errors import DuplicateKeyError
+
+# A ledger book keeps one set of balances apart from another: paper fills and live exchange fills
+# never mix. Entries written before books existed have no book field and belong to paper.
+PAPER_BOOK = "paper"
+LIVE_BOOK = "live"
+BOOKS = (PAPER_BOOK, LIVE_BOOK)
+
+
+def book_filter(book: str) -> Any:
+    """The ledger_entries filter value for one book."""
+    if book == PAPER_BOOK:
+        return {"$in": [None, PAPER_BOOK]}
+    if book == LIVE_BOOK:
+        return LIVE_BOOK
+    raise ValueError(f"ledger book must be one of {BOOKS}")
+
 
 class LedgerServiceV2:
     """Append-only ledger and reconciliation helper.
@@ -20,25 +37,30 @@ class LedgerServiceV2:
 
     @staticmethod
     def stable_entry_id(entry: dict[str, Any]) -> str:
-        material = "|".join(
-            str(entry.get(key, ""))
-            for key in [
-                "user_id",
-                "event_type",
-                "symbol",
-                "side",
-                "client_order_id",
-                "order_id",
-                "amount_usd",
-                "base_units",
-                "sequence",
-            ]
-        )
+        keys = [
+            "user_id",
+            "event_type",
+            "symbol",
+            "side",
+            "client_order_id",
+            "order_id",
+            "amount_usd",
+            "base_units",
+            "sequence",
+        ]
+        if entry.get("book") not in (None, PAPER_BOOK):
+            # Paper ids stay byte-identical to the ids written before books existed.
+            keys += ["book", "exchange", "trade_id"]
+        material = "|".join(str(entry.get(key, "")) for key in keys)
         return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
-    async def append_entry(self, entry: dict[str, Any]) -> dict[str, Any]:
+    async def append_entry(self, entry: dict[str, Any], skip_existing: bool = False) -> dict[str, Any] | None:
+        """Insert one entry. With skip_existing, an entry already in the ledger returns None instead of raising."""
         now = self.utc_now()
+        book = entry.get("book") or PAPER_BOOK
+        book_filter(book)
         normalized = {
+            "book": book,
             "user_id": entry["user_id"],
             "event_type": entry["event_type"],
             "symbol": entry.get("symbol"),
@@ -59,9 +81,24 @@ class LedgerServiceV2:
             "sequence": int(entry.get("sequence", 0)),
             "created_at": entry.get("created_at") or now,
         }
+        if book != PAPER_BOOK:
+            # Exchange trade identity: the uniq_live_fill_trade index keys on it.
+            normalized["exchange"] = entry.get("exchange")
+            normalized["trade_id"] = entry.get("trade_id")
         normalized["entry_id"] = entry.get("entry_id") or self.stable_entry_id(normalized)
-        await self.db.ledger_entries.insert_one(dict(normalized))  # copy: insert_one adds an ObjectId _id that breaks JSON responses
+        try:
+            await self.db.ledger_entries.insert_one(dict(normalized))  # copy: insert_one adds an ObjectId _id that breaks JSON responses
+        except DuplicateKeyError:
+            if not skip_existing:
+                raise
+            return None
         return normalized
+
+    @staticmethod
+    def _book_fields(book: str, exchange: str | None, trade_id: str | None) -> dict[str, Any]:
+        if book == PAPER_BOOK:
+            return {"book": PAPER_BOOK}
+        return {"book": book, "exchange": exchange, "trade_id": trade_id}
 
     async def record_buy_fill(
         self,
@@ -72,12 +109,18 @@ class LedgerServiceV2:
         notional_usd: float,
         fee_usd: float = 0.0,
         order: dict[str, Any] | None = None,
+        book: str = PAPER_BOOK,
+        exchange: str | None = None,
+        trade_id: str | None = None,
+        skip_existing: bool = False,
     ) -> list[dict[str, Any]]:
+        """Write the BUY_FILL and FEE entries. With skip_existing, entries already present are left out of the result."""
         order = order or {}
         gross_notional = float(notional_usd)
         fee = float(fee_usd or 0.0)
         cost_basis = gross_notional
         common = {
+            **self._book_fields(book, exchange, trade_id),
             "user_id": user_id,
             "symbol": symbol,
             "side": "BUY",
@@ -99,7 +142,8 @@ class LedgerServiceV2:
                     "cost_basis_delta": cost_basis,
                     "fee_usd": fee,
                     "sequence": 1,
-                }
+                },
+                skip_existing=skip_existing,
             ),
             await self.append_entry(
                 {
@@ -109,10 +153,11 @@ class LedgerServiceV2:
                     "cash_delta": 0.0,
                     "fee_usd": fee,
                     "sequence": 2,
-                }
+                },
+                skip_existing=skip_existing,
             ),
         ]
-        return entries
+        return [entry for entry in entries if entry is not None]
 
     async def record_sell_fill(
         self,
@@ -126,9 +171,15 @@ class LedgerServiceV2:
         sold_cost_basis: float = 0.0,
         realized_pnl: float = 0.0,
         order: dict[str, Any] | None = None,
+        book: str = PAPER_BOOK,
+        exchange: str | None = None,
+        trade_id: str | None = None,
+        skip_existing: bool = False,
     ) -> list[dict[str, Any]]:
+        """Write the SELL_FILL, REALIZED_PNL and FEE entries. With skip_existing, entries already present are left out."""
         order = order or {}
         common = {
+            **self._book_fields(book, exchange, trade_id),
             "user_id": user_id,
             "symbol": symbol,
             "side": "SELL",
@@ -138,7 +189,7 @@ class LedgerServiceV2:
             "idempotency_key": order.get("idempotency_key"),
             "metadata": {"order": order},
         }
-        return [
+        entries = [
             await self.append_entry(
                 {
                     **common,
@@ -151,7 +202,8 @@ class LedgerServiceV2:
                     "fee_usd": fee_usd,
                     "realized_pnl": realized_pnl,
                     "sequence": 1,
-                }
+                },
+                skip_existing=skip_existing,
             ),
             await self.append_entry(
                 {
@@ -160,7 +212,8 @@ class LedgerServiceV2:
                     "amount_usd": realized_pnl,
                     "realized_pnl": realized_pnl,
                     "sequence": 2,
-                }
+                },
+                skip_existing=skip_existing,
             ),
             await self.append_entry(
                 {
@@ -169,15 +222,25 @@ class LedgerServiceV2:
                     "amount_usd": fee_usd,
                     "fee_usd": fee_usd,
                     "sequence": 3,
-                }
+                },
+                skip_existing=skip_existing,
             ),
         ]
+        return [entry for entry in entries if entry is not None]
 
-    async def list_entries(self, user_id: str, limit: int = 250) -> list[dict[str, Any]]:
-        return await self.db.ledger_entries.find({"user_id": user_id}, {"_id": 0}).sort("created_at", -1).limit(limit).to_list(limit)
+    async def list_entries(self, user_id: str, limit: int = 250, book: str = PAPER_BOOK) -> list[dict[str, Any]]:
+        query = {"user_id": user_id, "book": book_filter(book)}
+        return await self.db.ledger_entries.find(query, {"_id": 0}).sort("created_at", -1).limit(limit).to_list(limit)
 
-    async def rebuild_from_ledger(self, user_id: str, starting_cash: float = 10000.0) -> dict[str, Any]:
-        entries = await self.db.ledger_entries.find({"user_id": user_id}, {"_id": 0}).sort("created_at", 1).to_list(10000)
+    async def symbol_entries(self, user_id: str, symbol: str, book: str) -> list[dict[str, Any]]:
+        """Every entry of one symbol in one book, oldest first."""
+        query = {"user_id": user_id, "book": book_filter(book), "symbol": symbol}
+        return await self.db.ledger_entries.find(query, {"_id": 0}).sort("created_at", 1).to_list(None)
+
+    async def rebuild_from_ledger(self, user_id: str, starting_cash: float = 10000.0, book: str = PAPER_BOOK) -> dict[str, Any]:
+        """Balances from one book. For the live book pass starting_cash 0: its cash is the net cash flow of live fills."""
+        query = {"user_id": user_id, "book": book_filter(book)}
+        entries = await self.db.ledger_entries.find(query, {"_id": 0}).sort("created_at", 1).to_list(10000)
         cash_balance = float(starting_cash)
         realized_pnl = 0.0
         positions: dict[str, dict[str, float]] = {}
@@ -215,6 +278,7 @@ class LedgerServiceV2:
 
         return {
             "user_id": user_id,
+            "book": book,
             "cash_balance": round(cash_balance, 8),
             "realized_pnl": round(realized_pnl, 8),
             "positions": normalized_positions,
@@ -222,8 +286,8 @@ class LedgerServiceV2:
             "rebuilt_at": self.utc_now(),
         }
 
-    async def reconcile(self, user_id: str, starting_cash: float = 10000.0, tolerance: float = 1e-6) -> dict[str, Any]:
-        rebuilt = await self.rebuild_from_ledger(user_id, starting_cash=starting_cash)
+    async def reconcile(self, user_id: str, starting_cash: float = 10000.0, tolerance: float = 1e-6, book: str = PAPER_BOOK) -> dict[str, Any]:
+        rebuilt = await self.rebuild_from_ledger(user_id, starting_cash=starting_cash, book=book)
         state = await self.db.portfolio_state.find_one({"user_id": user_id}, {"_id": 0}) or {}
         current_positions = await self.db.positions_v2.find({"user_id": user_id}, {"_id": 0}).to_list(1000)
 
@@ -261,6 +325,7 @@ class LedgerServiceV2:
 
         report = {
             "user_id": user_id,
+            "book": book,
             "status": "ok" if not issues else "mismatch",
             "issues": issues,
             "rebuilt": rebuilt,

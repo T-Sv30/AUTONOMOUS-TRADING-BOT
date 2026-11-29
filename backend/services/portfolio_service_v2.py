@@ -3,7 +3,7 @@ from typing import Any
 
 from pymongo.errors import DuplicateKeyError
 
-from services.ledger_service_v2 import LedgerServiceV2
+from services.ledger_service_v2 import PAPER_BOOK, LedgerServiceV2
 
 FILLED_STATUSES = ("filled", "partially_filled")
 
@@ -275,7 +275,7 @@ class PortfolioServiceV2:
         return {"realized_pnl": round(realized_pnl, 8), "gross_proceeds": round(gross_proceeds, 8), "net_proceeds": round(net_proceeds, 8), "fee_usd": round(fee_usd, 8), "remaining_units": round(max(remaining_units, 0.0), 12)}
 
     async def rebuild_from_ledger(self, user_id: str, starting_cash: float = 10000.0) -> dict[str, Any]:
-        return await self.ledger.rebuild_from_ledger(user_id, starting_cash=starting_cash)
+        return await self.ledger.rebuild_from_ledger(user_id, starting_cash=starting_cash, book=PAPER_BOOK)
 
     async def reconcile_with_ledger(self, user_id: str, starting_cash: float = 10000.0) -> dict[str, Any]:
-        return await self.ledger.reconcile(user_id, starting_cash=starting_cash)
+        return await self.ledger.reconcile(user_id, starting_cash=starting_cash, book=PAPER_BOOK)

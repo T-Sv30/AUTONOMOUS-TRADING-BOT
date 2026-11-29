@@ -1,7 +1,16 @@
 """M3 task 1: live exchange fills land in the member's live ledger book, apart from paper."""
 
+import hashlib
+
 import pytest
-from test_live_unknown_outcome_v2 import FakeExchange, FakeResponse, build_service, place_buy
+from fakes import FakeDB
+from test_live_unknown_outcome_v2 import USER, FakeExchange, FakeResponse, active_user_halts, build_service, place_buy, unknown_order
+
+from services.ledger_service_v2 import LIVE_BOOK, PAPER_BOOK, LedgerServiceV2
+from services.live_approval_challenge_service_v2 import LiveApprovalChallengeServiceV2
+from services.live_fill_recorder_v2 import ExchangeFill, LiveFillRecorderV2, LiveLedgerError
+from services.mongo_indexes_v2 import MongoIndexServiceV2
+from services.portfolio_service_v2 import PortfolioServiceV2
 
 FILLED_BUY = {
     "id": "ex-buy-1",
@@ -16,6 +25,179 @@ FILLED_BUY = {
 
 def live_entries(db):
     return [entry for entry in db.ledger_entries.docs if entry.get("book") == "live"]
+
+
+async def indexed_db() -> FakeDB:
+    """A fake db carrying the real indexes, so uniq_live_fill_trade rejects duplicates as Mongo would."""
+    db = FakeDB()
+    await MongoIndexServiceV2(db).ensure_indexes()
+    return db
+
+
+def fill(trade_id="t-1", side="BUY", price=50000.0, base_units=0.001, fee=0.05, fee_currency="USD", **overrides) -> ExchangeFill:
+    values = {
+        "exchange": "coinbase_exchange_v2",
+        "trade_id": trade_id,
+        "order_id": f"ex-{trade_id}",
+        "client_order_id": f"client-{trade_id}",
+        "symbol": "BTC-USD",
+        "side": side,
+        "price": price,
+        "base_units": base_units,
+        "quote_cost": round(price * base_units, 8),
+        "fee_usd": fee,
+        "fee_currency": fee_currency,
+        "filled_at": "2026-11-29T10:00:00+00:00",
+    }
+    values.update(overrides)
+    return ExchangeFill(**values)
+
+
+@pytest.mark.asyncio
+async def test_buy_fill_writes_live_book_entries_and_leaves_paper_untouched():
+    db = await indexed_db()
+    portfolio = PortfolioServiceV2(db)
+    await portfolio.ensure_account_state("user-1", starting_cash=1000.0)
+    await portfolio.record_buy_fill("user-1", "BTC-USD", 100.0, 1.0, 100.0, 0.1, order={"order_id": "paper-1"})
+    ledger = LedgerServiceV2(db)
+    paper_before = await ledger.rebuild_from_ledger("user-1", starting_cash=1000.0, book=PAPER_BOOK)
+    recorder = LiveFillRecorderV2(db)
+
+    written = await recorder.record("user-1", fill(), live_order_id="live-1")
+
+    assert [entry["event_type"] for entry in written] == ["BUY_FILL", "FEE"]
+    assert {entry["book"] for entry in written} == {LIVE_BOOK}
+    paper_after = await ledger.rebuild_from_ledger("user-1", starting_cash=1000.0, book=PAPER_BOOK)
+    assert {k: v for k, v in paper_after.items() if k != "rebuilt_at"} == {k: v for k, v in paper_before.items() if k != "rebuilt_at"}
+    assert (await portfolio.reconcile_with_ledger("user-1", starting_cash=1000.0))["status"] == "ok"
+    assert await recorder.live_position("user-1", "BTC-USD") == {"base_units": 0.001, "cost_basis": 50.0, "avg_cost": 50000.0}
+    live = await ledger.rebuild_from_ledger("user-1", starting_cash=0.0, book=LIVE_BOOK)
+    assert live["cash_balance"] == -50.0
+    assert [entry["book"] for entry in await ledger.list_entries("user-1", book=LIVE_BOOK)] == [LIVE_BOOK, LIVE_BOOK]
+    assert all(entry["book"] == PAPER_BOOK for entry in await ledger.list_entries("user-1"))
+
+
+@pytest.mark.asyncio
+async def test_same_trade_id_is_recorded_once():
+    db = await indexed_db()
+    recorder = LiveFillRecorderV2(db)
+
+    first = await recorder.record("user-1", fill(), live_order_id="live-1")
+    second = await recorder.record("user-1", fill(), live_order_id="live-1")
+
+    assert len(first) == 2
+    assert second is None
+    assert len(live_entries(db)) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_retry_after_a_crash_between_inserts_writes_only_the_missing_entries():
+    db = await indexed_db()
+    recorder = LiveFillRecorderV2(db)
+    await recorder.record("user-1", fill("t-buy", base_units=0.002), live_order_id="live-1")
+    insert_one = db.ledger_entries.insert_one
+    calls = {"n": 0}
+
+    async def crash_on_second_insert(doc):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise ConnectionError("process died between inserts")
+        return await insert_one(doc)
+
+    db.ledger_entries.insert_one = crash_on_second_insert
+    sell = fill("t-sell", side="SELL", price=60000.0, base_units=0.002, fee=0.1)
+    with pytest.raises(ConnectionError):
+        await recorder.record("user-1", sell, live_order_id="live-2")
+    db.ledger_entries.insert_one = insert_one
+    assert sorted(e["event_type"] for e in live_entries(db) if e["trade_id"] == "t-sell") == ["SELL_FILL"]
+
+    healed = await recorder.record("user-1", sell, live_order_id="live-2")
+
+    assert sorted(entry["event_type"] for entry in healed) == ["FEE", "REALIZED_PNL"]
+    sell_entries = [e for e in live_entries(db) if e["trade_id"] == "t-sell"]
+    assert sorted(e["event_type"] for e in sell_entries) == ["FEE", "REALIZED_PNL", "SELL_FILL"]
+    pnl = next(e for e in sell_entries if e["event_type"] == "REALIZED_PNL")
+    assert pnl["realized_pnl"] == round(120.0 - 100.0 - 0.1, 8)
+    assert await recorder.record("user-1", sell, live_order_id="live-2") is None
+    assert (await recorder.live_position("user-1", "BTC-USD"))["base_units"] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_partial_fill_then_cancel_records_only_the_filled_part(monkeypatch):
+    exchange = FakeExchange(post_outcome=None)
+    fake_db, service = build_service(monkeypatch, exchange)
+    await MongoIndexServiceV2(fake_db).ensure_indexes()
+    # An order for 0.002 BTC filled 0.0005 BTC in one trade, then the rest was cancelled.
+    response = {"id": "ex-partial", "status": "canceled", "filled_size": "0.0005", "executed_value": "25.0", "fill_fees": "0.025", "product_id": "BTC-USD"}
+    order = service.adapter.normalize_order_response(response, symbol="BTC-USD", side="BUY", requested={"base_units": 0.002, "client_order_id": "c-partial"})
+
+    result = await service._record_live_fill(user_id=USER, live_order_id="live-partial", order=order)
+
+    assert result["status"] == "recorded", result
+    position = await LiveFillRecorderV2(fake_db).live_position(USER, "BTC-USD")
+    assert position["base_units"] == 0.0005
+    assert position["avg_cost"] == 50000.0
+    fees = [entry["fee_usd"] for entry in live_entries(fake_db) if entry["event_type"] == "FEE"]
+    assert fees == [0.025]
+
+
+@pytest.mark.asyncio
+async def test_sell_realizes_pnl_against_live_average_cost():
+    db = await indexed_db()
+    recorder = LiveFillRecorderV2(db)
+    await recorder.record("user-1", fill("b1", price=50000.0, fee=0.0), live_order_id="live-1")
+    await recorder.record("user-1", fill("b2", price=60000.0, fee=0.0), live_order_id="live-2")
+
+    written = await recorder.record("user-1", fill("s1", side="SELL", price=58000.0, fee=0.10), live_order_id="live-3")
+
+    pnl = next(entry for entry in written if entry["event_type"] == "REALIZED_PNL")
+    assert pnl["realized_pnl"] == 2.90
+    sell = next(entry for entry in written if entry["event_type"] == "SELL_FILL")
+    assert sell["cost_basis_delta"] == -55.0
+    assert sell["cash_delta"] == 57.9
+    assert await recorder.live_position("user-1", "BTC-USD") == {"base_units": 0.001, "cost_basis": 55.0, "avg_cost": 55000.0}
+    rebuilt = await LedgerServiceV2(db).rebuild_from_ledger("user-1", starting_cash=0.0, book=LIVE_BOOK)
+    assert rebuilt["realized_pnl"] == 2.9
+
+
+@pytest.mark.asyncio
+async def test_sell_larger_than_live_position_records_nothing_and_raises():
+    db = await indexed_db()
+    recorder = LiveFillRecorderV2(db)
+    await recorder.record("user-1", fill("b1", base_units=0.001), live_order_id="live-1")
+    before = len(db.ledger_entries.docs)
+
+    with pytest.raises(LiveLedgerError, match="sell exceeds live position"):
+        await recorder.record("user-1", fill("s1", side="SELL", base_units=0.0011), live_order_id="live-2")
+
+    assert len(db.ledger_entries.docs) == before
+
+
+@pytest.mark.asyncio
+async def test_fee_in_base_currency_is_converted_and_unknown_currency_raises():
+    db = await indexed_db()
+    recorder = LiveFillRecorderV2(db)
+
+    written = await recorder.record("user-1", fill("b1", price=50000.0, fee=0.000002, fee_currency="BTC"), live_order_id="live-1")
+    fee_entry = next(entry for entry in written if entry["event_type"] == "FEE")
+    assert fee_entry["fee_usd"] == 0.1
+
+    before = len(db.ledger_entries.docs)
+    with pytest.raises(LiveLedgerError, match="fee currency"):
+        await recorder.record("user-1", fill("b2", fee=0.1, fee_currency="EUR"), live_order_id="live-2")
+    assert len(db.ledger_entries.docs) == before
+
+
+@pytest.mark.asyncio
+async def test_paper_entry_ids_are_unchanged_by_books():
+    # Paper ids hash exactly the material they hashed before the book field existed.
+    db = FakeDB()
+    [buy, _] = await LedgerServiceV2(db).record_buy_fill("user-1", "BTC-USD", 100.0, 1.0, 100.0, 0.1, order={"order_id": "o-1", "client_order_id": "c-1"})
+    material = "|".join(["user-1", "BUY_FILL", "BTC-USD", "BUY", "c-1", "o-1", "100.0", "1.0", "1"])
+
+    assert buy["book"] == PAPER_BOOK
+    assert buy["entry_id"] == hashlib.sha256(material.encode("utf-8")).hexdigest()
+    assert "trade_id" not in buy
 
 
 @pytest.mark.asyncio
@@ -37,3 +219,43 @@ async def test_filled_manual_live_order_records_its_fill(monkeypatch):
     assert buy["cash_delta"] == -10.0
     assert buy["fee_usd"] == 0.01
     assert [entry for entry in fake_db.ledger_entries.docs if entry.get("book") != "live"] == []
+    assert (await LiveFillRecorderV2(fake_db).live_position(USER, "BTC-USD"))["base_units"] == 0.0002
+    assert result["live_ledger"]["status"] == "recorded"
+
+
+@pytest.mark.asyncio
+async def test_resolving_an_unknown_order_that_filled_records_its_fill(monkeypatch):
+    exchange, fake_db, service, order_id = await unknown_order(monkeypatch, FakeResponse(200, FILLED_BUY))
+    await MongoIndexServiceV2(fake_db).ensure_indexes()
+
+    resolved = await service.resolve_unknown(USER, order_id)
+    again = await service._record_live_fill(user_id=USER, live_order_id=order_id, order=resolved["order"])
+
+    assert resolved["live_ledger"]["status"] == "recorded", resolved
+    assert sorted(entry["event_type"] for entry in live_entries(fake_db)) == ["BUY_FILL", "FEE"]
+    assert again["status"] == "already_recorded"
+    assert len(live_entries(fake_db)) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_fill_the_ledger_cannot_book_halts_the_member(monkeypatch):
+    sold = {"id": "ex-sell-1", "status": "done", "filled_size": "0.0002", "executed_value": "10.0", "fill_fees": "0.01", "product_id": "BTC-USD", "side": "sell"}
+    exchange = FakeExchange(post_outcome=FakeResponse(200, sold))
+    fake_db, service = build_service(monkeypatch, exchange)
+    challenge = await LiveApprovalChallengeServiceV2(fake_db).create_challenge(
+        user_id=USER, side="SELL", symbol="BTC-USD", base_units=0.0002, reference_price=50000.0
+    )
+
+    # Nothing was bought live, so the live book cannot cover this sell.
+    result = await service.place_market_sell(USER, "BTC-USD", 0.0002, 50000.0, approval_token=challenge["approval_token"])
+
+    assert result["live_ledger"]["status"] == "halted", result
+    assert live_entries(fake_db) == []
+    halts = active_user_halts(fake_db)
+    assert [halt["reason"] for halt in halts] == [service.live_ledger_halt_reason(result["live_order_id"])]
+    assert any(alert["type"] == "live_ledger_error" and alert["severity"] == "critical" for alert in fake_db.alerts.docs)
+    assert any(audit.get("live_ledger", {}) and audit["live_ledger"]["status"] == "halted" for audit in fake_db.live_order_audits.docs)
+    next_challenge = await LiveApprovalChallengeServiceV2(fake_db).create_challenge(user_id=USER, side="BUY", symbol="BTC-USD", notional_usd=10.0)
+    blocked = await service.place_market_buy(USER, "BTC-USD", 10.0, approval_token=next_challenge["approval_token"])
+    assert blocked["status"] == "pre_submit_blocked"
+    assert len(exchange.posts) == 1
