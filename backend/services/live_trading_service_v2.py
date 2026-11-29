@@ -1,3 +1,4 @@
+import logging
 from datetime import UTC, datetime
 from typing import Any
 
@@ -21,6 +22,8 @@ from services.live_order_state_service_v2 import LiveOrderState
 from services.live_submit_policy_v2 import LiveSubmitPolicyV2
 from services.live_trading_gate_v2 import LiveTradingGateV2
 from services.trading_mode_v2 import TradingModeService
+
+logger = logging.getLogger(__name__)
 
 # Statuses after which an order's cumulative fill no longer changes.
 FINAL_FILL_STATUSES = ("filled", "canceled")
@@ -426,28 +429,43 @@ class LiveTradingServiceV2:
         )
 
     async def _record_live_fill(self, *, user_id: str, live_order_id: str, order: dict[str, Any]) -> dict[str, Any]:
-        """Book a live order's fill in the member's live ledger. A fill that cannot be booked halts the member."""
+        """Book a live order's fill in the member's live ledger.
+
+        Any failure halts the member: the order is already final, so nothing else would book it again and the
+        next order would run against a live book that is missing this fill.
+        """
         try:
             fill = self.exchange_fill_from_order(order)
             if fill is None:
                 return {"status": "nothing_to_record"}
             written = await LiveFillRecorderV2(self.db).record(user_id, fill, live_order_id)
-        except LiveLedgerError as exc:
+        except Exception as exc:  # noqa: BLE001 - every booking failure must halt, not only LiveLedgerError
+            error = str(exc) if isinstance(exc, LiveLedgerError) else f"{type(exc).__name__}: {exc}"
+            return await self._halt_for_live_ledger(user_id=user_id, live_order_id=live_order_id, error=error)
+        return {"status": "recorded" if written else "already_recorded", "trade_id": fill.trade_id, "entries": len(written or [])}
+
+    async def _halt_for_live_ledger(self, *, user_id: str, live_order_id: str, error: str) -> dict[str, Any]:
+        halt = None
+        try:
             halt = await self.lifecycle.pre_submit.create_halt(
                 user_id=user_id,
                 scope="user",
                 reason=self.live_ledger_halt_reason(live_order_id),
                 created_by="live_trading_service",
             )
+        except Exception:  # noqa: BLE001 - best effort; the alert and the response still report the failure
+            logger.exception("could not create the live ledger halt for order %s", live_order_id)
+        try:
             await AlertService(self.db).emit(
                 user_id,
                 "live_ledger_error",
                 "critical",
                 f"Live order {live_order_id} filled but its fill could not be booked; live orders are halted until it is reconciled",
-                {"live_order_id": live_order_id, "error": str(exc)},
+                {"live_order_id": live_order_id, "error": error, "halted": halt is not None},
             )
-            return {"status": "halted", "error": str(exc), "halt": halt}
-        return {"status": "recorded" if written else "already_recorded", "trade_id": fill.trade_id, "entries": len(written or [])}
+        except Exception:  # noqa: BLE001 - best effort
+            logger.exception("could not alert on the live ledger failure for order %s", live_order_id)
+        return {"status": "halted" if halt else "halt_failed", "error": error, "halt": halt}
 
     @staticmethod
     def unknown_outcome_halt_reason(live_order_id: str) -> str:

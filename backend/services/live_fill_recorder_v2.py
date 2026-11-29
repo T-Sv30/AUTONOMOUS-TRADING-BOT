@@ -64,6 +64,12 @@ class LiveFillRecorderV2:
         raise LiveLedgerError(f"fee currency {fill.fee_currency} of trade {fill.trade_id} cannot be converted to USD")
 
     @staticmethod
+    def fee_in_base_units(fill: ExchangeFill) -> float:
+        """Coins the exchange kept as the fee: a base-currency fee shrinks what a buy adds and grows what a sell removes."""
+        base, _ = symbol_currencies(fill.symbol)
+        return float(fill.fee_usd) if fill.fee_currency.upper() == base else 0.0
+
+    @staticmethod
     def _validate(fill: ExchangeFill) -> None:
         _, quote = symbol_currencies(fill.symbol)
         if quote != "USD":
@@ -85,6 +91,7 @@ class LiveFillRecorderV2:
         """
         self._validate(fill)
         fee = round(self.fee_in_usd(fill), 8)
+        fee_units = self.fee_in_base_units(fill)
         order = {
             "order_id": fill.order_id,
             "client_order_id": fill.client_order_id,
@@ -94,24 +101,30 @@ class LiveFillRecorderV2:
         book = {"book": LIVE_BOOK, "exchange": fill.exchange, "trade_id": fill.trade_id, "skip_existing": True}
 
         if fill.side == "BUY":
+            units_received = round(fill.base_units - fee_units, 12)
+            if units_received <= UNITS_TOLERANCE:
+                raise LiveLedgerError(f"base-currency fee of trade {fill.trade_id} is not smaller than its size")
             written = await self.ledger.record_buy_fill(
-                user_id, fill.symbol, fill.price, fill.base_units, notional_usd=fill.quote_cost, fee_usd=fee, order=order, **book
+                user_id, fill.symbol, fill.price, units_received, notional_usd=fill.quote_cost, fee_usd=fee, order=order, **book
             )
         else:
             # The position before this trade: on a retry, entries this trade already wrote must not count.
             entries = await self.ledger.symbol_entries(user_id, fill.symbol, LIVE_BOOK)
             prior = [entry for entry in entries if (entry.get("exchange"), entry.get("trade_id")) != (fill.exchange, fill.trade_id)]
             position = self._position_from(prior)
-            if fill.base_units > position["base_units"] + UNITS_TOLERANCE:
+            units_removed = round(fill.base_units + fee_units, 12)
+            if position["base_units"] <= UNITS_TOLERANCE or units_removed > position["base_units"] + UNITS_TOLERANCE:
                 raise LiveLedgerError("sell exceeds live position")
-            sold_cost_basis = round(position["cost_basis"] * fill.base_units / position["base_units"], 8)
+            sold_cost_basis = round(position["cost_basis"] * units_removed / position["base_units"], 8)
             gross = float(fill.quote_cost)
-            net = gross - fee
+            # A quote-currency fee comes out of the proceeds. A base-currency fee was paid in coins, whose cost
+            # basis is already in sold_cost_basis, so subtracting it again would count it twice.
+            net = gross - fee if fee_units == 0 else gross
             written = await self.ledger.record_sell_fill(
                 user_id,
                 fill.symbol,
                 fill.price,
-                fill.base_units,
+                units_removed,
                 gross_proceeds=gross,
                 net_proceeds=net,
                 fee_usd=fee,
