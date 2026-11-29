@@ -43,9 +43,9 @@ async def members(count: int = 1):
 @pytest.mark.asyncio
 async def test_changed_limits_are_recorded_with_from_and_to():
     async with members() as (client, [(user_id, headers)]):
-        first = await client.post("/api/bot-config", headers=headers, json={"max_daily_loss": 0.02, "capital_floor": 5})
+        first = await client.post("/api/bot-config", headers=headers, json={"max_daily_loss": 0.02, "cooldown_seconds": 30, "capital_floor": 5})
         assert first.status_code == 200, first.text
-        second = await client.post("/api/bot-config", headers=headers, json={"max_daily_loss": 0.03, "cooldown_seconds": 60})
+        second = await client.post("/api/bot-config", headers=headers, json={"max_daily_loss": 0.03, "cooldown_seconds": 60})  # signup seeds max_daily_loss at 0.015
         assert second.status_code == 200, second.text
 
         response = await client.get("/api/bot-config/history", headers=headers)
@@ -53,10 +53,10 @@ async def test_changed_limits_are_recorded_with_from_and_to():
         history = response.json()["history"]
         assert len(history) == 2
         newest, oldest = history
-        assert oldest["changes"] == {"max_daily_loss": {"from": None, "to": 0.02}}
+        assert oldest["changes"] == {"max_daily_loss": {"from": 0.015, "to": 0.02}, "cooldown_seconds": {"from": None, "to": 30}}
         assert newest["changes"] == {
             "max_daily_loss": {"from": 0.02, "to": 0.03},
-            "cooldown_seconds": {"from": None, "to": 60},
+            "cooldown_seconds": {"from": 30, "to": 60},
         }
         assert newest["user_id"] == user_id and newest["changed_by"] == user_id
         assert newest["at"] > oldest["at"]
