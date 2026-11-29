@@ -95,7 +95,7 @@ async def test_signup_without_invite_is_refused_once_users_exist():
         async with client_from() as client:
             response = await client.post("/api/auth/signup", json=signup_body(email, None))
         assert response.status_code == 400, response.text
-        assert response.json()["detail"] == GENERIC
+        assert response.json()["error"]["message"] == GENERIC
         assert await db.users.find_one({"email": email}) is None
     finally:
         await cleanup([email], [seeded["id"]])
@@ -115,7 +115,7 @@ async def test_invite_is_single_use():
             user_ids.append(ok.json()["user"]["id"])
             again = await client.post("/api/auth/signup", json=signup_body(second, code))
         assert again.status_code == 400, again.text
-        assert again.json()["detail"] == GENERIC
+        assert again.json()["error"]["message"] == GENERIC
         stored = await db.invites.find_one({"id": invite["id"]})
         assert stored["used_at"] is not None
         assert stored["used_by"] == user_ids[0]
@@ -140,7 +140,7 @@ async def test_expired_and_revoked_invites_are_refused():
             for email, code in zip(emails, [expired_code, revoked_code], strict=True):
                 response = await client.post("/api/auth/signup", json=signup_body(email, code))
                 assert response.status_code == 400, response.text
-                assert response.json()["detail"] == GENERIC
+                assert response.json()["error"]["message"] == GENERIC
         assert await db.users.count_documents({"email": {"$in": emails}}) == 0
     finally:
         await cleanup(emails, [seeded["id"]], invite_ids)
@@ -199,7 +199,7 @@ async def test_failed_user_insert_releases_the_invite(monkeypatch):
         async with client_from() as client:
             response = await client.post("/api/auth/signup", json=signup_body(email, code))
         assert response.status_code == 400, response.text
-        assert response.json()["detail"] == GENERIC
+        assert response.json()["error"]["message"] == GENERIC
         stored = await db.invites.find_one({"id": invite["id"]})
         assert stored["used_at"] is None
         assert stored["used_by"] is None
@@ -264,7 +264,7 @@ async def test_terms_must_be_accepted():
         async with client_from() as client:
             refused = await client.post("/api/auth/signup", json=signup_body(email, code, accept_terms=False))
             assert refused.status_code == 400, refused.text
-            assert refused.json()["detail"] == GENERIC
+            assert refused.json()["error"]["message"] == GENERIC
             assert (await db.invites.find_one({"id": invite["id"]}))["used_at"] is None
             ok = await client.post("/api/auth/signup", json=signup_body(email, code))
             assert ok.status_code == 200, ok.text
