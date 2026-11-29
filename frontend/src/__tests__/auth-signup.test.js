@@ -5,6 +5,16 @@ import { apiClient } from '../lib/apiClient';
 import { getAccessToken, clearSession } from '../lib/session';
 import Auth from '../components/Auth';
 
+jest.mock('../components/ui/button', () => ({
+  Button: (props) => <button {...props} />,
+}));
+jest.mock('../components/ui/input', () => ({
+  Input: (props) => <input {...props} />,
+}));
+jest.mock('../components/ui/card', () => ({
+  Card: (props) => <div {...props} />,
+}));
+
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 let container;

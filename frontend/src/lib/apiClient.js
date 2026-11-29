@@ -75,7 +75,11 @@ apiClient.interceptors.response.use(
   async (error) => {
     const config = error?.config;
     const isAuthCall = typeof config?.url === 'string' && config.url.startsWith('/auth/');
-    if (error?.response?.status === 401 && config && !config._retried && !isAuthCall) {
+    if (error?.response?.status === 401 && config && !isAuthCall) {
+      if (config._retried) {
+        clearSession();
+        return Promise.reject(normalizeApiError(error));
+      }
       config._retried = true;
       if (await refreshSession()) {
         return apiClient.request(config);
