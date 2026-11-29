@@ -118,9 +118,11 @@ class EmergencyHaltReleaseRequest(BaseModel):
 
 
 def is_ops_admin(user: dict) -> bool:
+    # Dev convenience: with DEBUG on and OPS_ADMIN_ENABLED off, every caller may use the ops routes.
+    # Otherwise the admin role decides. Halt release and the global halt never use this bypass.
     if DEBUG and not OPS_ADMIN_ENABLED:
         return True
-    return bool(OPS_ADMIN_ENABLED and is_admin(user))
+    return is_admin(user)
 
 
 async def require_ops_admin(current_user: dict = Depends(get_current_user)):
@@ -339,7 +341,8 @@ async def ensure_mongo_indexes(current_user: dict = Depends(require_ops_admin)):
 
 @api_router.post("/ops/emergency-halt")
 async def emergency_halt(request: EmergencyHaltRequest, current_user: dict = Depends(get_current_user)):
-    if request.scope == "global" and not is_ops_admin(current_user):
+    # is_admin, not is_ops_admin: a global halt stops every member's live orders, so the DEBUG bypass must not apply.
+    if request.scope == "global" and not is_admin(current_user):
         raise HTTPException(status_code=403, detail="Admin privileges required for a global halt")
     now = datetime.now(UTC).isoformat()
     result = await db.bot_configs.update_many({"user_id": current_user["id"]}, {"$set": {"is_active": False, "halt_reason": request.reason, "updated_at": now}})
@@ -355,9 +358,21 @@ async def emergency_halt(request: EmergencyHaltRequest, current_user: dict = Dep
 
 
 @api_router.post("/ops/emergency-halt/release")
-async def release_emergency_halt(request: EmergencyHaltReleaseRequest, current_user: dict = Depends(require_ops_admin)):
+async def release_emergency_halt(request: EmergencyHaltReleaseRequest, current_user: dict = Depends(get_current_user)):
+    # is_admin, not is_ops_admin: the DEBUG bypass never applies here. An admin may release any halt.
+    # Anyone else may release only user halts on their own account that they created themselves,
+    # never the global halt, another member's halt, or a halt an admin placed (such as account_suspended).
     now = datetime.now(UTC).isoformat()
     target_user_id = None if request.scope == "global" else (request.user_id or current_user["id"])
-    released = await LivePreSubmitSafetyServiceV2(db).release_halts(user_id=target_user_id, scope=request.scope, released_by=current_user["id"])
+    safety = LivePreSubmitSafetyServiceV2(db)
+    if is_admin(current_user):
+        released = await safety.release_halts(user_id=target_user_id, scope=request.scope, released_by=current_user["id"])
+    else:
+        if request.scope == "global" or target_user_id != current_user["id"]:
+            raise HTTPException(status_code=403, detail="Admin privileges required to release this halt")
+        released = await safety.release_halts(user_id=target_user_id, scope="user", released_by=current_user["id"], created_by=current_user["id"])
+        if released == 0 and await db.live_halts.count_documents({"scope": "user", "user_id": target_user_id, "active": True}) > 0:
+            # Only halts someone else placed are active: those need an admin.
+            raise HTTPException(status_code=403, detail="Admin privileges required to release this halt")
     await AlertService(db).emit(current_user["id"], "operator_emergency_halt_released", "warning", f"Emergency halt released ({request.scope})", {"scope": request.scope, "user_id": target_user_id, "released_count": released})
     return {"status": "released", "scope": request.scope, "user_id": target_user_id, "released_count": released, "timestamp": now}

@@ -104,6 +104,14 @@ KRAKEN_BAD_ENCODING_MESSAGE = "Kraken API secret must be base64 text"
 KRAKEN_CHECK_FAILED_MESSAGE = "Kraken permission check failed"
 KRAKEN_KEY_INFO_PATH = "/0/private/GetApiKeyInfo"
 KRAKEN_WITHDRAW_PERMISSIONS = frozenset({"withdraw-funds", "add-withdraw-address", "update-withdraw-address"})
+# Fail closed on spellings we have not seen: any permission naming a withdrawal or transfer counts as withdraw-capable.
+KRAKEN_WITHDRAW_MARKERS = ("withdraw", "transfer")
+
+
+def kraken_can_withdraw(permissions: list[str]) -> bool:
+    return bool(KRAKEN_WITHDRAW_PERMISSIONS.intersection(permissions)) or any(
+        marker in permission.lower() for permission in permissions for marker in KRAKEN_WITHDRAW_MARKERS
+    )
 
 
 def kraken_sign(url_path: str, nonce: str, postdata: str, secret_b64: str) -> str:
@@ -158,7 +166,7 @@ class KrakenKeyChecker:
         return KeyPermissions(
             can_view="query-funds" in permissions,
             can_trade="modify-trades" in permissions,
-            can_withdraw=bool(KRAKEN_WITHDRAW_PERMISSIONS.intersection(permissions)),
+            can_withdraw=kraken_can_withdraw(permissions),
             raw=list(permissions),
             ip_allowlist=list(allowlist),
         )

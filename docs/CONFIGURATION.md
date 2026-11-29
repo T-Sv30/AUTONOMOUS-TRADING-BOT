@@ -22,15 +22,34 @@ The backend now centralizes runtime configuration in `services/settings_v2.py`.
 - CORS origins
 - JWT secret strength
 - session lengths (see below)
-- ops admin allowlist
+- ops admin allowlist (`OPS_ADMIN_EMAILS`) and the development ops bypass (`OPS_ADMIN_ENABLED`)
+- credential vault keys
 - Coinbase readonly/live credentials
 - manual live-trading gates
 - live-order kill switch
 
+## Roles, invites and admins
+
+Every account has one or more roles. Roles are read from the database on every request, so a change applies at once.
+
+| Role | What it can do |
+| --- | --- |
+| `member` | The default. Paper trading, its own bot, risk settings, exchange keys and alerts, live-preview reads, readiness, and halting its own live orders. Accounts stored before M2 with the old `user` role read as `member`. |
+| `trader` | A member who also holds `trading:live-execute`. Until per-member exchange routing (M3), every `/api/live-readonly/*`, `/api/live-trading/*` and `/api/live-approvals*` route uses the operator's own Coinbase key and is **admin-only**, so a trader cannot place live orders over HTTP yet. |
+| `admin` | Everything: invites, member suspension and reinstatement, role changes, the admin audit log (`GET /api/admin/audit`), the operator-key live routes, the global emergency halt and releasing any halt. |
+
+- **Signup is invite-only.** An admin creates a single-use invite with `POST /api/admin/invites` (optionally bound to one email, 1-30 days, default 7). The code is shown once; only its SHA-256 hash is stored. Creating and revoking invites is written to `admin_audit` (the code never is). A bad, used, expired or revoked code gets the generic `400 "Could not create account"`. Signup also needs `accept_terms`.
+- **First admin.** On a fresh database (no users yet) the first signup **without** an invite code becomes `admin`. When `OPS_ADMIN_EMAILS` is set, only those emails may use this path. In the UI, leave the invite code blank.
+- `OPS_ADMIN_EMAILS` (comma-separated, case-insensitive): who gets the `admin` role. A listed email gets it at signup and again at **every login**, so removing `admin` from a listed account through the role route does not last: remove the email from the list too.
+- `OPS_ADMIN_ENABLED` (default `False`) only matters when `DEBUG=True`. With `DEBUG=True` and `OPS_ADMIN_ENABLED=False` (the `.env.example` defaults), the ops routes `POST /api/ops/indexes/ensure` and `POST /api/ops/workers/stale-alerts` let every signed-in user through, as a local development convenience. Set `OPS_ADMIN_ENABLED=True` to require the admin role in development too. With `DEBUG=False` the admin role always decides and this variable has no effect. The emergency halt routes never use the development bypass: only an admin may create a global halt or release a global halt, another member's halt or a halt an admin placed (such as the `account_suspended` halt). A member may release only user halts on its own account that it created itself.
+- **Suspension** (`POST /api/admin/members/{id}/suspend`) revokes every access and refresh token of the member, stops its bot and places an `account_suspended` user halt. Reinstating does not release that halt; an admin releases it with `POST /api/ops/emergency-halt/release` and `{"scope": "user", "user_id": "<id>"}`.
+
 ## Sessions
 
-- `ACCESS_TOKEN_MINUTES` (default 15, allowed 5-60): lifetime of the bearer access token.
+- `ACCESS_TOKEN_MINUTES` (default 15, allowed 5-60): lifetime of the bearer access token. The frontend keeps it in memory only, never in `localStorage`.
 - `REFRESH_TOKEN_DAYS` (default 14, allowed 1-30): lifetime of the rotating refresh token. It lives in the `refresh_token` cookie (HttpOnly, SameSite=Strict, Path=/api/auth, Secure unless `DEBUG`). `POST /api/auth/refresh` rotates it; presenting an already-used token revokes every session of that user.
+- **Sessions slide.** Every refresh issues a new cookie valid for `REFRESH_TOKEN_DAYS` from that moment, so a session ends only after 14 days (by default) without use, on logout, on `POST /api/auth/logout-all`, on suspension or on refresh-token reuse. There is no absolute session limit yet.
+- **The frontend and the API must be on the same site** (the same registrable domain, for example `app.example.com` and `api.example.com`, or one host). The refresh cookie is `SameSite=Strict`, so a browser does not send it cross-site: if the two are on different sites, every page reload and every access-token expiry signs the user out.
 - `JWT_EXPIRE_HOURS` is removed. If it is still set, one deprecation warning is logged and the value is ignored.
 
 ## Redacted report
@@ -107,9 +126,30 @@ Member exchange API keys are stored envelope-encrypted (a per-record Fernet key 
 | Variable | Set on | Purpose |
 | --- | --- | --- |
 | `CREDENTIALS_PUBLIC_KEY_B64` | API and worker | Base64 of the PEM public key. Lets a process seal a key but never open one. |
-| `CREDENTIALS_PRIVATE_KEY_B64` | Worker only | Base64 of the PEM private key. For the worker (or the combined `all` process) only. Settings validation fails when `DEBUG=False`, this is set and `RUNTIME_ROLE` is anything other than `worker` or `all`. |
+| `CREDENTIALS_PRIVATE_KEY_B64` | Worker (or `all`) | Base64 of the PEM private key. For the worker (or the combined `all` process) only. Settings validation fails when `DEBUG=False`, this is set and `RUNTIME_ROLE` is anything other than `worker` or `all`. |
 
-Both default to empty. Keep the private key in a secret manager and never log it.
+Both default to empty. Keep the private key in a secret manager and never log it. Secret settings are hidden from `repr(SETTINGS)` and from settings validation errors.
+
+**`RUNTIME_ROLE=all` caveat.** The `all` role (the `.env.example` default) runs the API and the worker in one process, so that process holds the private key and the API can open stored keys. The "API seals, only the worker opens" separation exists only when you run split roles: `RUNTIME_ROLE=api` with the public key alone, and `RUNTIME_ROLE=worker` with the private key.
+
+## Indexes
+
+New collections in M2 rely on indexes: unique invite code hash and invite id, unique refresh-token hash, TTL expiry on invites and refresh tokens (`expires_at_ts`), and the partial unique index that allows one active exchange key per member and exchange. They are created only by the index bootstrap (`MongoIndexServiceV2.ensure_indexes`). In production `RUN_MONGO_INDEX_BOOTSTRAP` defaults to `False`, so run the bootstrap once after upgrading: either call `POST /api/ops/indexes/ensure` as an admin (it needs the `ops:indexes` scope, which `admin` has) and read the `errors` in its response, or start the API once with `RUN_MONGO_INDEX_BOOTSTRAP=True` and read the startup log. A failed index is reported there, not raised.
+
+## Upgrading to M2
+
+1. **Generate the vault key pair:** `cd backend && python -m scripts.generate_credential_keys`. It prints the public and private key as two base64 lines.
+2. **Place the keys:** `CREDENTIALS_PUBLIC_KEY_B64` on the API (and worker); `CREDENTIALS_PRIVATE_KEY_B64` on the worker only (see the `all` caveat above).
+3. **Admins:** set `OPS_ADMIN_EMAILS` to the operator's email(s), deploy, then log in with that account to receive the `admin` role. Existing accounts become active members.
+4. **Session settings:** remove `JWT_EXPIRE_HOURS` and set `ACCESS_TOKEN_MINUTES` (and optionally `REFRESH_TOKEN_DAYS`). Put the frontend and the API on the same site (see Sessions).
+5. **Indexes:** as an admin, run `POST /api/ops/indexes/ensure` and check that its `errors` list is empty.
+6. **Revoke pre-upgrade tokens.** Access tokens issued before the upgrade keep their old expiry (12 hours by default, longer if `JWT_EXPIRE_HOURS` was raised) and stay valid until then. To end them now, bump every user's token version in `mongosh`:
+
+   ```js
+   db.users.updateMany({}, {$inc: {token_version: 1}})
+   ```
+
+   Everyone then signs in again and gets a short access token plus a refresh cookie.
 
 `MARKET_DATA_SOURCE` accepts `live` (real Coinbase prices, default), `simulated` (deterministic fake prices for tests and CI) or `replay`. The older `SIMULATION_MODE` is deprecated; when only it is set, `True` maps to `simulated` and anything else to `live`, with a warning.
 

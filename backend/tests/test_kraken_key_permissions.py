@@ -86,6 +86,14 @@ async def test_every_withdraw_code_sets_can_withdraw(code):
     assert result.can_withdraw is True
 
 
+@pytest.mark.parametrize("code", ["withdraw-crypto", "Transfer-Funds", "WITHDRAW", "earn-transfer"])
+async def test_unknown_withdraw_or_transfer_permission_sets_can_withdraw(code):
+    # Fail closed: a spelling Kraken may add later still counts as withdraw-capable.
+    body = {"error": [], "result": {"permissions": ["query-funds", "modify-trades", code], "ip_allowlist": []}}
+    result, _ = await run(body)
+    assert result.can_withdraw is True
+
+
 async def test_trade_and_query_permissions_map():
     result, _ = await run(_fixture("no_withdraw"))
     assert (result.can_view, result.can_trade, result.can_withdraw) == (True, True, False)

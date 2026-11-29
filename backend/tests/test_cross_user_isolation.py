@@ -265,6 +265,8 @@ USER_SCOPED = [
     Scoped("POST", "/api/bot/start", "bot_configs", "halt_reason", echoes=False),
     Scoped("POST", "/api/bot/stop", "bot_configs", "halt_reason", echoes=False),
     Scoped("POST", "/api/ops/emergency-halt", "live_halts", "reason", {"reason": "isolation test", "scope": "user"}, echoes=False),
+    # A member releases only their own self-created user halts; other members' halts need an admin (403, tested in the safety suite).
+    Scoped("POST", "/api/ops/emergency-halt/release", "live_halts", "reason", {"scope": "user"}, echoes=False),
     Scoped("POST", "/api/exchange-keys", "exchange_credentials", "label", {"exchange": "kraken", "api_key": "isolation-key-wxyz", "api_secret": "isolation-secret"}, echoes=False),
     Scoped("DELETE", "/api/exchange-keys/{credential_id}", "exchange_credentials", "label", echoes=False),
 ]
@@ -304,8 +306,7 @@ ADMIN_ONLY = [
     AdminOnly("GET", "/api/live-trading/audits"),
     AdminOnly("POST", "/api/live-approvals/challenge", {"side": "BUY", "symbol": "BTC-USD", "notional_usd": 5.0}),
     AdminOnly("GET", "/api/live-approvals"),
-    # Ops admin: require_ops_admin (the test turns OPS_ADMIN_ENABLED on, as production must).
-    AdminOnly("POST", "/api/ops/emergency-halt/release", {"scope": "user"}),
+    # Ops admin: require_ops_admin (the test turns OPS_ADMIN_ENABLED on, which disables the DEBUG bypass).
     AdminOnly("POST", "/api/ops/indexes/ensure"),
     AdminOnly("POST", "/api/ops/workers/stale-alerts"),
 ]
@@ -402,7 +403,7 @@ async def test_member_b_mutations_leave_member_a_untouched(route, sealer):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", ADMIN_ONLY, ids=route_id)
 async def test_member_gets_403_on_admin_only_routes(route, sealer, monkeypatch):
-    # Production setting: without it DEBUG lets every caller through require_ops_admin.
+    # With DEBUG on, OPS_ADMIN_ENABLED on turns off the dev bypass, so require_ops_admin checks the admin role.
     monkeypatch.setattr(api_routes_v3, "OPS_ADMIN_ENABLED", True)
     members: list[Member] = []
     try:

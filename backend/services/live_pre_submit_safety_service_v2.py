@@ -103,8 +103,8 @@ class LivePreSubmitSafetyServiceV2:
         await self.db.live_halts.insert_one(dict(record))  # copy: insert_one adds an ObjectId _id that breaks JSON responses
         return record
 
-    async def release_halts(self, *, user_id: str | None, scope: str, released_by: str, reason: str | None = None) -> int:
-        """Deactivate active halts of one scope, optionally only those with this exact reason.
+    async def release_halts(self, *, user_id: str | None, scope: str, released_by: str, reason: str | None = None, created_by: str | None = None) -> int:
+        """Deactivate active halts of one scope, optionally only those with this exact reason or created by this user.
 
         Returns how many were released.
         """
@@ -117,6 +117,8 @@ class LivePreSubmitSafetyServiceV2:
             query["user_id"] = user_id
         if reason is not None:
             query["reason"] = reason
+        if created_by is not None:
+            query["created_by"] = created_by
         result = await self.db.live_halts.update_many(
             query,
             {"$set": {"active": False, "released_at": self.utc_now().isoformat(), "released_by": released_by}},

@@ -32,6 +32,29 @@ def test_settings_redacted_report_never_exposes_secret_values():
     assert report["live_trading"]["approval_token"]["redacted"] == "***"
 
 
+def test_settings_repr_never_shows_secret_values():
+    secrets = {
+        "credentials_private_key_b64": "PRIVATE-KEY-MARKER-0001",
+        "jwt_secret": "JWT-SECRET-MARKER-0002-long-enough-for-production",
+        "coinbase_exchange_api_secret": "API-SECRET-MARKER-0003",
+        "coinbase_exchange_passphrase": "PASSPHRASE-MARKER-0004",
+        "live_approval_token": "APPROVAL-TOKEN-MARKER-0005",
+        "mongo_url": "mongodb://user:MONGO-PASSWORD-MARKER-0006@db:27017",
+    }
+    settings = SettingsV2(debug=False, runtime_role="worker", cors_origins=["https://example.com"], **secrets)
+    for rendered in (repr(settings), str(settings)):
+        for value in secrets.values():
+            assert value not in rendered
+
+
+def test_settings_validation_error_hides_the_private_key():
+    marker = "PRIVATE-KEY-MARKER-in-a-validation-error"
+    with pytest.raises(ValidationError) as exc:
+        SettingsV2(debug=False, runtime_role="api", jwt_secret="x" * 40, credentials_private_key_b64=marker)
+    assert "CREDENTIALS_PRIVATE_KEY_B64" in str(exc.value)
+    assert marker not in str(exc.value)
+
+
 def test_settings_rejects_weak_production_jwt_secret():
     with pytest.raises(ValidationError):
         SettingsV2(debug=False, jwt_secret="short", cors_origins=["https://example.com"])

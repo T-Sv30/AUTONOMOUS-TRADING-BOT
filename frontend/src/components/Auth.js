@@ -119,9 +119,11 @@ const Auth = () => {
                     placeholder="Invite code"
                     value={inviteCode}
                     onChange={(e) => setInviteCode(e.target.value)}
-                    required
                     className="w-full"
                   />
+                  <p className="text-xs text-muted-foreground mt-1" data-testid="invite-code-hint">
+                    Leave blank only if you are setting up a new server.
+                  </p>
                 </div>
                 <label className="flex items-start gap-2 text-sm">
                   <input

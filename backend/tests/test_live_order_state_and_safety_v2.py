@@ -16,10 +16,11 @@ os.environ.setdefault("RUN_MONGO_INDEX_BOOTSTRAP", "false")
 
 import httpx
 import pytest
-from auth_helpers import signup_member
+from auth_helpers import signup_admin, signup_member
 from fakes import FakeDB
 
 import api_routes_v3
+import auth_core
 from app_factory import create_app
 from app_state import db
 from services.live_approval_challenge_service_v2 import LiveApprovalChallengeServiceV2
@@ -110,8 +111,8 @@ async def test_pre_submit_safety_blocks_active_halt():
         await cleanup(user_id)
 
 
-async def signup(client: httpx.AsyncClient, email: str):
-    body = await signup_member(client, email, "HaltTestPassword123!")
+async def signup(client: httpx.AsyncClient, email: str, admin: bool = False):
+    body = await (signup_admin if admin else signup_member)(client, email, "HaltTestPassword123!")
     return body["user"]["id"], {"Authorization": f"Bearer {body['access_token']}"}
 
 
@@ -170,7 +171,7 @@ async def test_global_emergency_halt_blocks_a_different_user():
     admin_id = other_id = None
     try:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://testserver") as client:
-            admin_id, admin_headers = await signup(client, admin_email)
+            admin_id, admin_headers = await signup(client, admin_email, admin=True)
             other_id, _ = await signup(client, other_email)
             await fresh_reconciliation(other_id)
 
@@ -192,7 +193,7 @@ async def test_global_emergency_halt_blocks_a_different_user():
 
 
 @pytest.mark.asyncio
-async def test_only_ops_admins_create_global_halts_or_release_halts(monkeypatch):
+async def test_member_cannot_create_a_global_halt_with_ops_admin_enabled(monkeypatch):
     monkeypatch.setattr(api_routes_v3, "OPS_ADMIN_ENABLED", True)
     email = f"halt-non-admin-{uuid.uuid4().hex}@example.com"
     user_id = None
@@ -206,13 +207,141 @@ async def test_only_ops_admins_create_global_halts_or_release_halts(monkeypatch)
 
             own_halt = await client.post("/api/ops/emergency-halt", headers=headers, json={"reason": "self halt"})
             assert own_halt.status_code == 200, own_halt.text
-
-            release = await client.post("/api/ops/emergency-halt/release", headers=headers, json={"scope": "user"})
-            assert release.status_code == 403, release.text
-
         assert await db.live_halts.count_documents({"user_id": user_id, "active": True}) == 1
     finally:
         await cleanup_route_user(user_id, email)
+
+
+def debug_bypass_on(monkeypatch):
+    """The shipped .env.example: DEBUG on, OPS_ADMIN_ENABLED off, so is_ops_admin lets every caller through."""
+    monkeypatch.setattr(api_routes_v3, "DEBUG", True)
+    monkeypatch.setattr(api_routes_v3, "OPS_ADMIN_ENABLED", False)
+    assert api_routes_v3.is_ops_admin({"id": "m", "roles": ["member"]}) is True
+
+
+@pytest.mark.asyncio
+async def test_member_cannot_create_a_global_halt_under_the_debug_bypass(monkeypatch):
+    debug_bypass_on(monkeypatch)
+    email = f"halt-debug-global-{uuid.uuid4().hex}@example.com"
+    user_id = None
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://testserver") as client:
+            user_id, headers = await signup(client, email)
+            response = await client.post("/api/ops/emergency-halt", headers=headers, json={"reason": "not allowed", "scope": "global"})
+        assert response.status_code == 403, response.text
+        assert await db.live_halts.count_documents({"scope": "global", "active": True}) == 0
+    finally:
+        await cleanup_route_user(user_id, email)
+
+
+@pytest.mark.asyncio
+async def test_debug_bypass_does_not_let_a_member_release_other_halts(monkeypatch):
+    debug_bypass_on(monkeypatch)
+    member_email = f"halt-member-{uuid.uuid4().hex}@example.com"
+    other_email = f"halt-victim-{uuid.uuid4().hex}@example.com"
+    member_id = other_id = None
+    safety = LivePreSubmitSafetyServiceV2(db)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://testserver") as client:
+            member_id, headers = await signup(client, member_email)
+            other_id, _ = await signup(client, other_email)
+            await safety.create_halt(user_id=None, scope="global", reason="pytest global", created_by="pytest-admin")
+            await safety.create_halt(user_id=other_id, scope="user", reason="victim halt", created_by=other_id)
+
+            global_release = await client.post("/api/ops/emergency-halt/release", headers=headers, json={"scope": "global"})
+            assert global_release.status_code == 403, global_release.text
+            other_release = await client.post("/api/ops/emergency-halt/release", headers=headers, json={"scope": "user", "user_id": other_id})
+            assert other_release.status_code == 403, other_release.text
+
+        assert await db.live_halts.count_documents({"scope": "global", "active": True}) == 1
+        assert await db.live_halts.count_documents({"user_id": other_id, "active": True}) == 1
+    finally:
+        await cleanup_route_user(member_id, member_email)
+        await cleanup_route_user(other_id, other_email)
+
+
+@pytest.mark.asyncio
+async def test_reinstated_member_cannot_release_the_suspension_halt(monkeypatch):
+    debug_bypass_on(monkeypatch)
+    admin_email = f"halt-suspend-admin-{uuid.uuid4().hex}@example.com"
+    member_email = f"halt-suspended-{uuid.uuid4().hex}@example.com"
+    admin_id = member_id = None
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://testserver") as client:
+            admin_id, admin_headers = await signup(client, admin_email, admin=True)
+            member_id, _ = await signup(client, member_email)
+            suspended = await client.post(f"/api/admin/members/{member_id}/suspend", headers=admin_headers, json={"reason": "pytest"})
+            assert suspended.status_code == 200, suspended.text
+            reinstated = await client.post(f"/api/admin/members/{member_id}/reinstate", headers=admin_headers)
+            assert reinstated.status_code == 200, reinstated.text
+            # Suspension bumped token_version: a fresh token for the reinstated member.
+            member_headers = {"Authorization": f"Bearer {auth_core.token_for(await db.users.find_one({'id': member_id}))}"}
+
+            release = await client.post("/api/ops/emergency-halt/release", headers=member_headers, json={"scope": "user"})
+            assert release.status_code == 403, release.text
+            assert await db.live_halts.count_documents({"user_id": member_id, "active": True, "reason": "account_suspended"}) == 1
+
+            # Their own halt on top of it: they can release that one, never the admin's.
+            own = await client.post("/api/ops/emergency-halt", headers=member_headers, json={"reason": "self halt"})
+            assert own.status_code == 200, own.text
+            partial = await client.post("/api/ops/emergency-halt/release", headers=member_headers, json={"scope": "user"})
+            assert partial.status_code == 200, partial.text
+            assert partial.json()["released_count"] == 1
+            assert await db.live_halts.count_documents({"user_id": member_id, "active": True, "reason": "account_suspended"}) == 1
+    finally:
+        await cleanup_route_user(admin_id, admin_email)
+        await cleanup_route_user(member_id, member_email)
+        if admin_id:
+            await db.admin_audit.delete_many({"admin_id": admin_id})
+
+
+@pytest.mark.asyncio
+async def test_member_releases_a_halt_they_created(monkeypatch):
+    for ops_admin_enabled in (False, True):
+        monkeypatch.setattr(api_routes_v3, "DEBUG", True)
+        monkeypatch.setattr(api_routes_v3, "OPS_ADMIN_ENABLED", ops_admin_enabled)
+        email = f"halt-self-{uuid.uuid4().hex}@example.com"
+        user_id = None
+        try:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://testserver") as client:
+                user_id, headers = await signup(client, email)
+                own = await client.post("/api/ops/emergency-halt", headers=headers, json={"reason": "self halt"})
+                assert own.status_code == 200, own.text
+                release = await client.post("/api/ops/emergency-halt/release", headers=headers, json={"scope": "user"})
+                assert release.status_code == 200, release.text
+                assert release.json()["released_count"] == 1
+            assert await db.live_halts.count_documents({"user_id": user_id, "active": True}) == 0
+        finally:
+            await cleanup_route_user(user_id, email)
+
+
+@pytest.mark.asyncio
+async def test_admin_releases_every_kind_of_halt(monkeypatch):
+    for debug, ops_admin_enabled in ((True, False), (False, False), (False, True)):
+        monkeypatch.setattr(api_routes_v3, "DEBUG", debug)
+        monkeypatch.setattr(api_routes_v3, "OPS_ADMIN_ENABLED", ops_admin_enabled)
+        admin_email = f"halt-releaser-{uuid.uuid4().hex}@example.com"
+        member_email = f"halt-released-{uuid.uuid4().hex}@example.com"
+        admin_id = member_id = None
+        safety = LivePreSubmitSafetyServiceV2(db)
+        try:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://testserver") as client:
+                admin_id, admin_headers = await signup(client, admin_email, admin=True)
+                member_id, _ = await signup(client, member_email)
+                await safety.create_halt(user_id=None, scope="global", reason="pytest global", created_by=admin_id)
+                await safety.create_halt(user_id=member_id, scope="user", reason="member halt", created_by=member_id)
+                await safety.create_halt(user_id=member_id, scope="user", reason="account_suspended", created_by=admin_id)
+
+                released_global = await client.post("/api/ops/emergency-halt/release", headers=admin_headers, json={"scope": "global"})
+                assert released_global.status_code == 200, released_global.text
+                assert released_global.json()["released_count"] == 1
+                released_member = await client.post("/api/ops/emergency-halt/release", headers=admin_headers, json={"scope": "user", "user_id": member_id})
+                assert released_member.status_code == 200, released_member.text
+                assert released_member.json()["released_count"] == 2
+            assert await db.live_halts.count_documents({"active": True, "$or": [{"scope": "global"}, {"user_id": member_id}]}) == 0
+        finally:
+            await cleanup_route_user(admin_id, admin_email)
+            await cleanup_route_user(member_id, member_email)
 
 
 class SpyLiveAdapter:

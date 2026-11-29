@@ -96,11 +96,14 @@ export async function login(email, password) {
 }
 
 export async function signup({ email, password, inviteCode, acceptTerms }) {
-  const response = await apiClient.post(
-    '/auth/signup',
-    { email, password, invite_code: inviteCode, accept_terms: acceptTerms },
-    { withCredentials: true }
-  );
+  // A pasted code often carries spaces or a newline. A blank code is left out: only the
+  // very first account on a new server signs up without one (it becomes the admin).
+  const code = (inviteCode || '').trim();
+  const body = { email, password, accept_terms: acceptTerms };
+  if (code) {
+    body.invite_code = code;
+  }
+  const response = await apiClient.post('/auth/signup', body, { withCredentials: true });
   return response.data;
 }
 

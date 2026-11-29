@@ -84,21 +84,23 @@ flowchart LR
     App[frontend/src/App.js]
     Auth[Auth Component]
     Dashboard[Dashboard Component]
-    LocalStorage[(localStorage token/user)]
+    Session[(in-memory access token + HttpOnly refresh cookie)]
     API[/REACT_APP_BACKEND_URL/api/]
 
     App --> Auth
     App --> Dashboard
-    App --> LocalStorage
+    App --> Session
     Auth -->|signup/login| API
     Dashboard -->|poll every 10s| API
-    LocalStorage -->|Axios Authorization interceptor| API
+    Session -->|Axios Authorization interceptor, refresh on 401| API
 ```
 
 ### Frontend behavior
 
 - `App.js` reads `REACT_APP_BACKEND_URL` and exports `API` as `${BACKEND_URL}/api`.
-- Axios attaches `Authorization: Bearer <token>` from `localStorage` to requests.
+- Axios attaches `Authorization: Bearer <token>` from an in-memory session (`lib/session.js`); nothing is kept in `localStorage`.
+- The access token lives `ACCESS_TOKEN_MINUTES` (15 by default). On a 401 the client calls `POST /api/auth/refresh`, which rotates the HttpOnly, `SameSite=Strict` refresh cookie (Path `/api/auth`) and returns a new access token. Refreshes are serialized across tabs. Because the cookie is `SameSite=Strict`, the frontend and the API must be served from the same site.
+- Signup needs an invite code and accepted terms, except for the first account on a fresh database, which becomes admin.
 - `Dashboard.js` polls dashboard, trades, positions, risk metrics, and bot config every 10 seconds.
 - Bot start/stop is controlled through `/api/bot/start` and `/api/bot/stop`.
 
@@ -132,8 +134,8 @@ Key endpoints:
 
 | Endpoint | Purpose |
 |---|---|
-| `POST /api/auth/signup` | Create user, default bot config, issue JWT |
-| `POST /api/auth/login` | Verify credentials, issue JWT |
+| `POST /api/auth/signup` | Create user (invite code and terms required; first account becomes admin), default bot config, issue access token and refresh cookie |
+| `POST /api/auth/login` | Verify credentials, issue access token and refresh cookie |
 | `GET /api/dashboard/stats` | Aggregate portfolio/dashboard summary |
 | `GET /api/trades` | List recent trades |
 | `GET /api/positions` | List marked positions |
@@ -394,7 +396,7 @@ These are not necessarily bugs, but they are the next design pressure points:
 
 1. **Global app state:** database/auth/bot manager are module-level globals, which makes isolated testing and multi-instance deployment harder.
 2. **Route modules import services directly:** dependency injection is limited; test seams are manual.
-3. **Frontend stores JWT in localStorage:** convenient, but weaker than secure cookie/session architecture for production.
+3. **Session tokens (resolved in M2):** the access token is short-lived and held in memory; the refresh token is a rotating HttpOnly `SameSite=Strict` cookie with reuse detection.
 4. **Bot manager starts with API process:** production should separate API and worker processes or add leader election.
 5. **No formal domain layer:** trading, accounting, risk, execution, and persistence are service-based but not yet strict clean architecture.
 6. **Live endpoints lack role/MFA boundary:** authenticated user is enough today; production live execution should require stronger authorization.

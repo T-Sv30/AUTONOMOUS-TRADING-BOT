@@ -73,7 +73,20 @@ async def test_env_named_user_gets_admin_on_login():
 
 
 def test_is_ops_admin_follows_the_role(monkeypatch):
+    member = {"id": "m", "email": "m@x.io", "roles": ["member"]}
+    admin = {"id": "a", "email": "a@x.io", "roles": ["admin"]}
+    # Production: the admin role decides, whatever OPS_ADMIN_ENABLED says.
     monkeypatch.setattr(api_routes_v3, "DEBUG", False)
+    for enabled in (True, False):
+        monkeypatch.setattr(api_routes_v3, "OPS_ADMIN_ENABLED", enabled)
+        assert api_routes_v3.is_ops_admin(member) is False
+        assert api_routes_v3.is_ops_admin(admin) is True
+    # DEBUG with OPS_ADMIN_ENABLED on: the role decides too.
+    monkeypatch.setattr(api_routes_v3, "DEBUG", True)
     monkeypatch.setattr(api_routes_v3, "OPS_ADMIN_ENABLED", True)
-    assert api_routes_v3.is_ops_admin({"id": "m", "email": "m@x.io", "roles": ["member"]}) is False
-    assert api_routes_v3.is_ops_admin({"id": "a", "email": "a@x.io", "roles": ["admin"]}) is True
+    assert api_routes_v3.is_ops_admin(member) is False
+    assert api_routes_v3.is_ops_admin(admin) is True
+    # DEBUG with OPS_ADMIN_ENABLED off: the dev bypass lets everyone through.
+    monkeypatch.setattr(api_routes_v3, "OPS_ADMIN_ENABLED", False)
+    assert api_routes_v3.is_ops_admin(member) is True
+    assert api_routes_v3.is_ops_admin(admin) is True

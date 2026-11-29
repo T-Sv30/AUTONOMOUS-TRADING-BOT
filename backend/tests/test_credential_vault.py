@@ -76,6 +76,25 @@ def test_opener_rejects_bad_records(keypair):
         assert API_SECRET not in str(exc.value)
 
 
+def test_non_json_plaintext_is_not_kept_as_the_error_cause(keypair):
+    from cryptography.fernet import Fernet
+
+    from services.credential_vault_v2 import _oaep
+
+    pub, priv, _, _ = keypair
+    data_key = Fernet.generate_key()
+    sealed = {
+        **CredentialSealer(pub).seal(SECRET),
+        "wrapped_key": base64.b64encode(serialization.load_pem_public_key(pub).encrypt(data_key, _oaep())).decode(),
+        "token": Fernet(data_key).encrypt(f"not json {API_SECRET}".encode()).decode(),
+    }
+    with pytest.raises(CredentialVaultError) as exc:
+        CredentialOpener(priv).open(sealed)
+    # A JSONDecodeError cause would carry the decrypted text in .doc.
+    assert exc.value.__cause__ is None
+    assert exc.value.__suppress_context__ is True
+
+
 def test_rejects_small_and_non_rsa_public_keys():
     small = rsa.generate_private_key(public_exponent=65537, key_size=2048).public_key()
     pem = small.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)

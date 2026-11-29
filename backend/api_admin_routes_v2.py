@@ -28,6 +28,10 @@ class InviteCreate(BaseModel):
 async def create_invite(body: InviteCreate, admin: dict[str, Any] = Depends(require_admin)):
     code, invite = await InviteServiceV2(db).create(admin["id"], expires_in_days=body.expires_in_days, email=body.email)
     invite.pop("code_hash", None)
+    # The audit row names the invite, never the code or its hash.
+    await MemberAdminServiceV2(db).audit(
+        admin, "invite_create", None, {"invite_id": invite["id"], "email": invite["email"], "expires_at": invite["expires_at"].isoformat()}
+    )
     return {"code": code, "invite": invite}
 
 
@@ -40,6 +44,7 @@ async def list_invites(limit: int = Query(100, ge=1, le=500), admin: dict[str, A
 async def revoke_invite(invite_id: str, admin: dict[str, Any] = Depends(require_admin)):
     if not await InviteServiceV2(db).revoke(invite_id):
         raise HTTPException(status_code=404, detail="Invite not found")
+    await MemberAdminServiceV2(db).audit(admin, "invite_revoke", None, {"invite_id": invite_id})
     return {"status": "revoked", "id": invite_id}
 
 

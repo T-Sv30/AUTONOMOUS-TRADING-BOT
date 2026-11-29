@@ -315,6 +315,42 @@ async def test_admin_creates_lists_and_revokes_invites():
         assert (await db.invites.find_one({"id": invite["id"]}))["revoked"] is True
     finally:
         await cleanup([], [admin["id"]], invite_ids)
+        await db.admin_audit.delete_many({"admin_id": admin["id"]})
+
+
+@pytest.mark.asyncio
+async def test_invite_create_and_revoke_are_audited_without_the_code():
+    admin, headers = await seed_user(["admin"])
+    invite_ids = []
+    try:
+        async with client_from() as client:
+            created = await client.post("/api/admin/invites", headers=headers, json={"expires_in_days": 3, "email": "Bound@Example.com"})
+            assert created.status_code == 200, created.text
+            code, invite = created.json()["code"], created.json()["invite"]
+            invite_ids.append(invite["id"])
+            revoked = await client.post(f"/api/admin/invites/{invite['id']}/revoke", headers=headers)
+            assert revoked.status_code == 200, revoked.text
+            missing = await client.post("/api/admin/invites/does-not-exist/revoke", headers=headers)
+            assert missing.status_code == 404
+
+        rows = await db.admin_audit.find({"admin_id": admin["id"]}, {"_id": 0}).sort("at", 1).to_list(None)
+        assert [row["action"] for row in rows] == ["invite_create", "invite_revoke"]
+        create_row, revoke_row = rows
+        # Same shape as the member admin rows.
+        for row in rows:
+            assert set(row) == {"id", "admin_id", "action", "target_user_id", "details", "at"}
+            assert row["target_user_id"] is None
+        assert create_row["details"]["invite_id"] == invite["id"]
+        assert create_row["details"]["email"] == "bound@example.com"
+        assert create_row["details"]["expires_at"]
+        assert revoke_row["details"] == {"invite_id": invite["id"]}
+        stored_hash = (await db.invites.find_one({"id": invite["id"]}))["code_hash"]
+        for row in rows:
+            assert code not in repr(row)
+            assert stored_hash not in repr(row)
+    finally:
+        await cleanup([], [admin["id"]], invite_ids)
+        await db.admin_audit.delete_many({"admin_id": admin["id"]})
 
 
 @pytest.mark.asyncio

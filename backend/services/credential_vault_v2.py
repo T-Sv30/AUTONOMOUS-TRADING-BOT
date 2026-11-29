@@ -11,6 +11,7 @@ import hashlib
 import json
 from typing import Any
 
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
@@ -43,7 +44,7 @@ class CredentialSealer:
     def __init__(self, public_key_pem: bytes):
         try:
             key = serialization.load_pem_public_key(public_key_pem)
-        except (ValueError, TypeError) as exc:
+        except (ValueError, TypeError, UnsupportedAlgorithm) as exc:
             raise CredentialVaultError("Credential public key is not valid PEM") from exc
         _check_size(key)
         self._public_key = key
@@ -66,7 +67,7 @@ class CredentialOpener:
     def __init__(self, private_key_pem: bytes):
         try:
             key = serialization.load_pem_private_key(private_key_pem, password=None)
-        except (ValueError, TypeError) as exc:
+        except (ValueError, TypeError, UnsupportedAlgorithm) as exc:
             raise CredentialVaultError("Credential private key is not valid PEM") from exc
         _check_size(key)
         self._private_key = key
@@ -80,13 +81,14 @@ class CredentialOpener:
         try:
             wrapped = base64.b64decode(sealed["wrapped_key"], validate=True)
             data_key = self._private_key.decrypt(wrapped, _oaep())
-        except (KeyError, TypeError, ValueError, binascii.Error) as exc:
-            raise CredentialVaultError("Could not unwrap credential key") from exc
+        except (KeyError, TypeError, ValueError, binascii.Error):
+            raise CredentialVaultError("Could not unwrap credential key") from None
         try:
             plaintext = Fernet(data_key).decrypt(sealed["token"])
             secret = json.loads(plaintext)
-        except (KeyError, TypeError, ValueError, InvalidToken) as exc:
-            raise CredentialVaultError("Could not decrypt credential") from exc
+        except (KeyError, TypeError, ValueError, InvalidToken):
+            # from None: a JSONDecodeError keeps the decrypted plaintext in .doc, so it must not ride along as __cause__.
+            raise CredentialVaultError("Could not decrypt credential") from None
         if not isinstance(secret, dict):
             raise CredentialVaultError("Could not decrypt credential")
         return secret
