@@ -259,7 +259,9 @@ async def test_a_fill_the_ledger_cannot_book_halts_the_member(monkeypatch):
     assert any(audit.get("live_ledger", {}) and audit["live_ledger"]["status"] == "halted" for audit in fake_db.live_order_audits.docs)
     next_challenge = await LiveApprovalChallengeServiceV2(fake_db).create_challenge(user_id=USER, side="BUY", symbol="BTC-USD", notional_usd=10.0)
     blocked = await service.place_market_buy(USER, "BTC-USD", 10.0, approval_token=next_challenge["approval_token"])
-    assert blocked["status"] == "pre_submit_blocked"
+    # The live book is missing the sell, so the live limits cannot be computed and fail closed before pre-submit.
+    assert blocked["status"] == "blocked", blocked
+    assert blocked["risk_decision"]["metadata"]["live_limits"]["breached"] == ["usage_unavailable"]
     assert len(exchange.posts) == 1
 
 

@@ -167,6 +167,11 @@ NUMERIC_SETTINGS = [
     "RISK_METRICS_RETENTION_DAYS",
     "ACCESS_TOKEN_MINUTES",
     "REFRESH_TOKEN_DAYS",
+    "LIVE_MAX_DAILY_LOSS_USD",
+    "LIVE_MAX_DAILY_NOTIONAL_USD",
+    "LIVE_MAX_OPEN_EXPOSURE_USD",
+    "LIVE_MAX_ORDERS_PER_DAY",
+    "LIVE_MAX_OPEN_ORDERS",
 ]
 
 
@@ -200,6 +205,17 @@ def clean_numeric_env(monkeypatch, valid_env):
         ("ACCESS_TOKEN_MINUTES", "abc"),
         ("REFRESH_TOKEN_DAYS", "0"),
         ("REFRESH_TOKEN_DAYS", "31"),
+        ("LIVE_MAX_DAILY_LOSS_USD", "0"),
+        ("LIVE_MAX_DAILY_LOSS_USD", "10001"),
+        ("LIVE_MAX_DAILY_NOTIONAL_USD", "0.5"),
+        ("LIVE_MAX_DAILY_NOTIONAL_USD", "100001"),
+        ("LIVE_MAX_OPEN_EXPOSURE_USD", "0.5"),
+        ("LIVE_MAX_OPEN_EXPOSURE_USD", "nan"),
+        ("LIVE_MAX_ORDERS_PER_DAY", "0"),
+        ("LIVE_MAX_ORDERS_PER_DAY", "1001"),
+        ("LIVE_MAX_ORDERS_PER_DAY", "2.5"),
+        ("LIVE_MAX_OPEN_ORDERS", "0"),
+        ("LIVE_MAX_OPEN_ORDERS", "21"),
     ],
 )
 def test_malformed_or_out_of_range_numeric_setting_fails_load_naming_it(monkeypatch, clean_numeric_env, name, value):
@@ -220,6 +236,11 @@ def test_malformed_or_out_of_range_numeric_setting_fails_load_naming_it(monkeypa
         ("RISK_METRICS_RETENTION_DAYS", "1", "3650"),
         ("ACCESS_TOKEN_MINUTES", "5", "60"),
         ("REFRESH_TOKEN_DAYS", "1", "30"),
+        ("LIVE_MAX_DAILY_LOSS_USD", "0.01", "10000"),
+        ("LIVE_MAX_DAILY_NOTIONAL_USD", "1", "100000"),
+        ("LIVE_MAX_OPEN_EXPOSURE_USD", "1", "100000"),
+        ("LIVE_MAX_ORDERS_PER_DAY", "1", "1000"),
+        ("LIVE_MAX_OPEN_ORDERS", "1", "20"),
     ],
 )
 def test_numeric_settings_accept_their_bounds(monkeypatch, clean_numeric_env, name, low, high):

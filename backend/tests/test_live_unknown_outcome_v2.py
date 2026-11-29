@@ -113,6 +113,8 @@ BAD_GATEWAY = FakeResponse(502, "<html><body>502 Bad Gateway</body></html>")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", [TIMEOUT, BAD_GATEWAY], ids=["timeout", "502_html"])
 async def test_unknown_outcome_is_recorded_halted_and_blocks_the_next_order(monkeypatch, outcome):
+    # Room for a second open order, so the halt and pre-submit check are what stop it (the live limits would too).
+    monkeypatch.setenv("LIVE_MAX_OPEN_ORDERS", "5")
     exchange = FakeExchange(post_outcome=outcome)
     fake_db, service = build_service(monkeypatch, exchange)
 
