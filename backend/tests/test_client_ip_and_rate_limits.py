@@ -107,13 +107,19 @@ async def test_strict_readyz_fails_when_a_proxy_is_not_trusted():
 async def test_phase14_ignores_a_claimed_rate_limit_flag(monkeypatch):
     import services.rate_limit_v2 as rate_limit
 
+    def service():
+        # The class has no constructor; evaluate() reads self.db, so set it the way a caller would.
+        instance = Phase14OperationsHardeningServiceV2()
+        instance.db = FakeDB()
+        return instance
+
     monkeypatch.setattr(rate_limit, "_instances", 0)
     claimed = {"rate_limiting_enabled": True}
-    result = await Phase14OperationsHardeningServiceV2(FakeDB()).evaluate("u1", claimed)
+    result = await service().evaluate("u1", claimed)
     assert "rate_limiting_enabled" in {item["name"] for item in result["blockers"]}
 
     monkeypatch.setattr(rate_limit, "_instances", 1)
-    result = await Phase14OperationsHardeningServiceV2(FakeDB()).evaluate("u1", {"rate_limiting_enabled": False})
+    result = await service().evaluate("u1", {"rate_limiting_enabled": False})
     assert "rate_limiting_enabled" not in {item["name"] for item in result["blockers"]}
 
 
