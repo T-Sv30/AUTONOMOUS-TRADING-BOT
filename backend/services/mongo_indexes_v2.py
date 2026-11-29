@@ -54,6 +54,9 @@ class MongoIndexServiceV2:
 
         await create(self.db.users, [("email", 1)], unique=True, name="uniq_users_email")
         await create(self.db.users, [("id", 1)], unique=True, name="uniq_users_id")
+        await create(self.db.invites, [("code_hash", 1)], unique=True, name="uniq_invite_code_hash")
+        await create(self.db.invites, [("id", 1)], unique=True, name="uniq_invite_id")
+        await create(self.db.invites, [("expires_at_ts", 1)], expireAfterSeconds=0, name="invites_expiry_ttl")
         await create(self.db.bot_configs, [("user_id", 1)], unique=True, name="uniq_bot_config_user")
         await create(self.db.risk_metrics, [("user_id", 1), ("timestamp", -1)], name="risk_metrics_user_timestamp")
         await create(self.db.risk_metrics, [("created_at_ts", 1)], expireAfterSeconds=self.risk_metrics_retention_seconds(), name="risk_metrics_ttl")

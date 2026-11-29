@@ -16,6 +16,7 @@ os.environ.setdefault("RUN_MONGO_INDEX_BOOTSTRAP", "false")
 
 import httpx
 import pytest
+from auth_helpers import signup_member
 from fakes import FakeDB
 
 import api_routes_v3
@@ -110,9 +111,7 @@ async def test_pre_submit_safety_blocks_active_halt():
 
 
 async def signup(client: httpx.AsyncClient, email: str):
-    response = await client.post("/api/auth/signup", json={"email": email, "password": "HaltTestPassword123!"})
-    assert response.status_code == 200, response.text
-    body = response.json()
+    body = await signup_member(client, email, "HaltTestPassword123!")
     return body["user"]["id"], {"Authorization": f"Bearer {body['access_token']}"}
 
 

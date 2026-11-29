@@ -13,6 +13,7 @@ from app_state import db, logger, pwd_context, security
 from runtime_config import JWT_EXPIRE_HOURS, JWT_SECRET, OPS_ADMIN_EMAILS
 from services.admin_bootstrap_v2 import AdminBootstrapV2
 from services.authorization_v2 import public_user
+from services.invite_service_v2 import TERMS_VERSION, InviteServiceV2
 
 AUTH_FAILURE_WINDOW_MINUTES = 15
 AUTH_FAILURE_LIMIT = 8  # per (email, ip) pair: another IP cannot lock the owner out
@@ -32,6 +33,8 @@ class User(BaseModel):
 class UserCreate(BaseModel):
     email: EmailStr
     password: str = Field(min_length=12, max_length=256)
+    invite_code: str | None = Field(default=None, max_length=256)
+    accept_terms: bool = False
 
 
 class UserLogin(BaseModel):
@@ -117,28 +120,58 @@ async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(s
     return user
 
 
+async def reject_signup(email: str, ip: str, cause: Exception | None = None):
+    await record_auth_failure(email, ip)
+    raise HTTPException(status_code=400, detail=SIGNUP_FAILED_DETAIL) from cause
+
+
 async def signup(user_data: UserCreate, ip: str):
     email = normalize_email(user_data.email)
     await enforce_auth_throttle(email, ip)
+    if not user_data.accept_terms:
+        await reject_signup(email, ip)
     existing = await db.users.find_one({"email": email})
     if existing:
-        await record_auth_failure(email, ip)
-        raise HTTPException(status_code=400, detail=SIGNUP_FAILED_DETAIL)
+        await reject_signup(email, ip)
 
     user = User(email=email, password_hash=pwd_context.hash(user_data.password))
     user_dict = user.model_dump()
     user_dict["email"] = normalize_email(user_dict["email"])
     user_dict["created_at"] = user_dict["created_at"].isoformat()
     user_dict["token_version"] = 0
+    user_dict["status"] = "active"
+
     bootstrap = AdminBootstrapV2(db, OPS_ADMIN_EMAILS)
-    if await bootstrap.may_sign_up_without_invite(email) and await bootstrap.claim_first_admin(user.id):
+    invites = InviteServiceV2(db)
+    invite: dict[str, Any] | None = None
+    claimed_bootstrap = False
+    if user_data.invite_code:
+        invite = await invites.claim(user_data.invite_code, email, used_by=user.id)
+        if not invite:
+            await reject_signup(email, ip)
+        user_dict["invited_by"] = invite["created_by"]
+    else:
+        # Only a fresh deployment lets someone in without an invite, and only the winner of the claim.
+        if not await bootstrap.may_sign_up_without_invite(email) or not await bootstrap.claim_first_admin(user.id):
+            await reject_signup(email, ip)
+        claimed_bootstrap = True
         user_dict["roles"] = ["admin"]
+        user_dict["invited_by"] = None
+    user_dict["terms_version"] = TERMS_VERSION
+    user_dict["terms_accepted_at"] = datetime.now(UTC).isoformat()
+
     try:
         await db.users.insert_one(user_dict)
-    except DuplicateKeyError as exc:
-        # A concurrent signup with the same email won the uniq_users_email index.
-        await record_auth_failure(email, ip)
-        raise HTTPException(status_code=400, detail=SIGNUP_FAILED_DETAIL) from exc
+    except Exception as exc:
+        # Give back what was claimed, so a failed signup burns neither the invite nor the one-time admin claim.
+        if invite:
+            await invites.release(invite["id"])
+        if claimed_bootstrap:
+            await bootstrap.release_first_admin()
+        if isinstance(exc, DuplicateKeyError):
+            # A concurrent signup with the same email won the uniq_users_email index.
+            await reject_signup(email, ip, cause=exc)
+        raise
 
     config = {
         "user_id": user.id,

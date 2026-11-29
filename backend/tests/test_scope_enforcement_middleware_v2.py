@@ -13,6 +13,7 @@ os.environ.setdefault("RUN_MONGO_INDEX_BOOTSTRAP", "false")
 
 import httpx
 import pytest
+from auth_helpers import signup_member
 
 from app_factory import create_app
 from app_state import db
@@ -20,9 +21,7 @@ from services.authorization_v2 import Scope
 
 
 async def signup_user(client: httpx.AsyncClient, email: str):
-    response = await client.post("/api/auth/signup", json={"email": email, "password": "ScopeTestPassword123!"})
-    assert response.status_code == 200, response.text
-    body = response.json()
+    body = await signup_member(client, email, "ScopeTestPassword123!")
     return body["user"]["id"], {"Authorization": f"Bearer {body['access_token']}"}
 
 

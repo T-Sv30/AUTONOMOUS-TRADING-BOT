@@ -19,6 +19,7 @@ from datetime import UTC, datetime, timedelta
 import httpx
 import jwt
 import pytest
+from auth_helpers import signup_member
 from pydantic import ValidationError
 
 from app_factory import create_app
@@ -42,9 +43,7 @@ async def client_from(ip: str):
 
 async def signup(email: str, ip: str):
     async with client_from(ip) as client:
-        response = await client.post("/api/auth/signup", json={"email": email, "password": PASSWORD})
-    assert response.status_code == 200, response.text
-    return response.json()
+        return await signup_member(client, email, PASSWORD)
 
 
 async def cleanup(emails: list[str], user_id: str | None = None) -> None:

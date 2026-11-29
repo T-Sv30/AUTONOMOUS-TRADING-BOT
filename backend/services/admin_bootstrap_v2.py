@@ -29,6 +29,10 @@ class AdminBootstrapV2:
             return False
         return True
 
+    async def release_first_admin(self) -> None:
+        """Undo a won claim when the admin's user document could not be stored, so the next signup can win it."""
+        await self.db.system_flags.delete_one({"_id": BOOTSTRAP_FLAG_ID})
+
     async def apply_env_admin(self, user: dict[str, Any]) -> dict[str, Any]:
         email = str(user.get("email", "")).lower().strip()
         if email not in self.admin_emails or is_admin(user):

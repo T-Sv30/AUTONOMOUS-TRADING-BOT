@@ -6,6 +6,7 @@ import api_routes_v3
 import auth_core
 from services.admin_bootstrap_v2 import AdminBootstrapV2
 from services.authorization_v2 import DEFAULT_USER_SCOPES, effective_scopes, normalize_roles, public_user
+from services.invite_service_v2 import InviteServiceV2
 
 
 def test_stored_user_role_reads_as_member():
@@ -23,13 +24,14 @@ async def test_first_signup_without_invite_becomes_admin(monkeypatch):
     bootstrap = AdminBootstrapV2(fake, set())
     assert await bootstrap.may_sign_up_without_invite("first@x.io") is True
 
-    body = await auth_core.signup(auth_core.UserCreate(email="first@x.io", password="correct horse battery"), "1.2.3.4")
+    body = await auth_core.signup(auth_core.UserCreate(email="first@x.io", password="correct horse battery", accept_terms=True), "1.2.3.4")
 
     assert body.user["roles"] == ["admin"]
     assert fake.users.docs[0]["roles"] == ["admin"]
     assert fake.system_flags.docs[0]["user_id"] == body.user["id"]
     # The database is no longer empty: the next signup is an ordinary member.
-    second = await auth_core.signup(auth_core.UserCreate(email="second@x.io", password="correct horse battery"), "1.2.3.4")
+    code, _ = await InviteServiceV2(fake).create(body.user["id"])
+    second = await auth_core.signup(auth_core.UserCreate(email="second@x.io", password="correct horse battery", invite_code=code, accept_terms=True), "1.2.3.4")
     assert second.user["roles"] == ["member"]
     assert "roles" not in fake.users.docs[1]
 

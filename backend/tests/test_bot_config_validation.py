@@ -16,6 +16,7 @@ from contextlib import asynccontextmanager
 
 import httpx
 import pytest
+from auth_helpers import signup_member
 
 from app_factory import create_app
 from app_state import db
@@ -27,9 +28,7 @@ async def signed_up_client():
     user_id = None
     try:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://testserver") as client:
-            response = await client.post("/api/auth/signup", json={"email": email, "password": "BotConfigPassword123!"})
-            assert response.status_code == 200, response.text
-            body = response.json()
+            body = await signup_member(client, email, "BotConfigPassword123!")
             user_id = body["user"]["id"]
             yield client, user_id, {"Authorization": f"Bearer {body['access_token']}"}
     finally:
