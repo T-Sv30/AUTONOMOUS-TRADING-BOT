@@ -92,7 +92,11 @@ class ScopeEnforcementMiddlewareV2(BaseHTTPMiddleware):
         if not payload or "user_id" not in payload:
             return None
         user = await db.users.find_one({"id": payload["user_id"]}, {"_id": 0})
-        if not user or not token_version_matches(payload, user):
+        if not user:
+            return None
+        if user.get("status") == "suspended":
+            return user  # dispatch answers 403 before the token_version check, which suspension bumps
+        if not token_version_matches(payload, user):
             return None
         if not user.get("roles"):
             user["roles"] = ["user"]
@@ -121,6 +125,9 @@ class ScopeEnforcementMiddlewareV2(BaseHTTPMiddleware):
         user = await self.load_user(request)
         if not user:
             return self.auth_error(401, "UNAUTHORIZED", "Authentication required")
+
+        if user.get("status") == "suspended":
+            return self.auth_error(403, "FORBIDDEN", "Account suspended")
 
         if not has_scope(user, required_scope):
             return self.auth_error(403, "FORBIDDEN", f"Missing required scope: {required_scope}")

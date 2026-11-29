@@ -115,6 +115,9 @@ async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(s
     user = await db.users.find_one({"id": payload["user_id"]}, {"_id": 0})
     if not user:
         raise HTTPException(status_code=401, detail="User not found")
+    # Before the token_version check: suspension bumps the version, and the member must still see 403.
+    if user.get("status") == "suspended":
+        raise HTTPException(status_code=403, detail="Account suspended")
     if not token_version_matches(payload, user):
         raise HTTPException(status_code=401, detail="Token revoked")
     return user
@@ -192,7 +195,7 @@ async def login(credentials: UserLogin, ip: str):
     email = normalize_email(credentials.email)
     await enforce_auth_throttle(email, ip)
     user = await db.users.find_one({"email": email}, {"_id": 0})
-    if not user or not pwd_context.verify(credentials.password, user["password_hash"]):
+    if not user or user.get("status") == "suspended" or not pwd_context.verify(credentials.password, user["password_hash"]):
         await record_auth_failure(email, ip)
         raise HTTPException(status_code=401, detail="Invalid credentials")
 
