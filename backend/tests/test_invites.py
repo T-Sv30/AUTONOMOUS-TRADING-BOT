@@ -270,7 +270,7 @@ async def test_terms_must_be_accepted():
             assert ok.status_code == 200, ok.text
             user_ids.append(ok.json()["user"]["id"])
         stored = await db.users.find_one({"email": email})
-        assert stored["terms_version"] == "2026-11-28"
+        assert stored["terms_version"] == "2026-11-29"
         assert stored["terms_accepted_at"]
         assert stored["status"] == "active"
         assert stored["invited_by"] == seeded["id"]

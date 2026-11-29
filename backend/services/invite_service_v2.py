@@ -7,7 +7,7 @@ from typing import Any
 from pymongo import ReturnDocument
 
 # Bump this when docs/MEMBER_TERMS.md changes; each member's record shows the version they accepted.
-TERMS_VERSION = "2026-11-28"
+TERMS_VERSION = "2026-11-29"
 
 PUBLIC_PROJECTION = {"_id": 0, "code_hash": 0}
 
