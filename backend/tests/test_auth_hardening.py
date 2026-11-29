@@ -128,24 +128,24 @@ async def test_signup_with_an_existing_email_gives_the_generic_error():
 
 
 @pytest.mark.asyncio
-async def test_access_token_expires_in_12_hours_and_carries_token_version():
+async def test_access_token_expires_in_15_minutes_and_carries_token_version():
     email = f"token-exp-{uuid.uuid4().hex}@example.com"
     user_id = None
     try:
         body = await signup(email, random_ip())
         user_id = body["user"]["id"]
         claims = jwt.decode(body["access_token"], options={"verify_signature": False})
-        expected = datetime.now(UTC) + timedelta(hours=12)
+        expected = datetime.now(UTC) + timedelta(minutes=15)
         assert abs(claims["exp"] - expected.timestamp()) < 120
         assert claims.get("tv") == 0
     finally:
         await cleanup([email], user_id)
 
 
-@pytest.mark.parametrize("hours", [0, 169])
-def test_jwt_expire_hours_is_validated(hours):
+@pytest.mark.parametrize("minutes", [4, 61])
+def test_access_token_minutes_is_validated(minutes):
     with pytest.raises(ValidationError):
-        SettingsV2(debug=True, jwt_secret="debug", jwt_expire_hours=hours)
+        SettingsV2(debug=True, jwt_secret="debug", access_token_minutes=minutes)
 
 
 @pytest.mark.asyncio
