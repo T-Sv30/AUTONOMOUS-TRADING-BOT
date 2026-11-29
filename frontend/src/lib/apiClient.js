@@ -1,4 +1,5 @@
 import axios from 'axios';
+import { getAccessToken, refreshSession, clearSession } from './session';
 
 export const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 export const API_BASE_URL = `${BACKEND_URL}/api`;
@@ -61,7 +62,7 @@ export const apiClient = axios.create({
 });
 
 apiClient.interceptors.request.use((config) => {
-  const token = localStorage.getItem('token');
+  const token = getAccessToken();
   if (token) {
     config.headers.Authorization = `Bearer ${token}`;
   }
@@ -71,8 +72,41 @@ apiClient.interceptors.request.use((config) => {
 
 apiClient.interceptors.response.use(
   (response) => response,
-  (error) => Promise.reject(normalizeApiError(error))
+  async (error) => {
+    const config = error?.config;
+    const isAuthCall = typeof config?.url === 'string' && config.url.startsWith('/auth/');
+    if (error?.response?.status === 401 && config && !config._retried && !isAuthCall) {
+      config._retried = true;
+      if (await refreshSession()) {
+        return apiClient.request(config);
+      }
+      clearSession();
+    }
+    return Promise.reject(normalizeApiError(error));
+  }
 );
+
+export async function login(email, password) {
+  const response = await apiClient.post('/auth/login', { email, password }, { withCredentials: true });
+  return response.data;
+}
+
+export async function signup({ email, password, inviteCode, acceptTerms }) {
+  const response = await apiClient.post(
+    '/auth/signup',
+    { email, password, invite_code: inviteCode, accept_terms: acceptTerms },
+    { withCredentials: true }
+  );
+  return response.data;
+}
+
+export async function logoutRequest() {
+  try {
+    await apiClient.post('/auth/logout', null, { withCredentials: true });
+  } catch {
+    // Local sign-out proceeds regardless.
+  }
+}
 
 export async function getTradingMode() {
   const response = await apiClient.get('/trading-mode');
