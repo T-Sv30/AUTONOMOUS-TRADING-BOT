@@ -54,6 +54,10 @@ class SettingsV2(BaseModel):
     run_mongo_index_bootstrap: bool = False
     api_embed_bot_manager: bool = False
 
+    # Credential vault: the API process may only seal (public key); only the worker holds the private key.
+    credentials_public_key_b64: str = ""
+    credentials_private_key_b64: str = ""
+
     jwt_secret: str = ""
     # Access token lifetime. Short by default; revocation is per user through token_version.
     jwt_expire_hours: int = Field(default=12, ge=1, le=168)
@@ -108,6 +112,8 @@ class SettingsV2(BaseModel):
             runtime_role=runtime_role,
             run_mongo_index_bootstrap=cls.env_bool("RUN_MONGO_INDEX_BOOTSTRAP", debug),
             api_embed_bot_manager=cls.env_bool("API_EMBED_BOT_MANAGER", debug or runtime_role == RuntimeRole.ALL),
+            credentials_public_key_b64=os.getenv("CREDENTIALS_PUBLIC_KEY_B64", "").strip(),
+            credentials_private_key_b64=os.getenv("CREDENTIALS_PRIVATE_KEY_B64", "").strip(),
             jwt_secret=os.getenv("JWT_SECRET") or ("local-debug-placeholder" if debug else ""),
             jwt_expire_hours=env_number("JWT_EXPIRE_HOURS"),
             cors_origins=cls.parse_csv(os.getenv("CORS_ORIGINS", "http://localhost:3000")),
@@ -178,6 +184,12 @@ class SettingsV2(BaseModel):
                 raise ValueError("LIVE_EXECUTION_ADAPTER must be coinbase_exchange_v2 in live-trading mode")
             if self.live_manual_approval_required and not self.live_approval_token:
                 raise ValueError("LIVE_APPROVAL_TOKEN must be configured when manual live approval is required")
+        return self
+
+    @model_validator(mode="after")
+    def validate_credential_key_placement(self) -> "SettingsV2":
+        if self.runtime_role == RuntimeRole.API and not self.debug and self.credentials_private_key_b64:
+            raise ValueError("CREDENTIALS_PRIVATE_KEY_B64 must not be set on the API process; only the worker may hold it")
         return self
 
     @staticmethod

@@ -93,6 +93,17 @@ TRADING_MODE=paper
 MARKET_DATA_SOURCE=live
 ```
 
+## Credential vault
+
+Member exchange API keys are stored envelope-encrypted (a per-record Fernet key wrapped with RSA-OAEP). Generate a 3072-bit key pair from `backend/` with `python -m scripts.generate_credential_keys`; it prints two lines.
+
+| Variable | Set on | Purpose |
+| --- | --- | --- |
+| `CREDENTIALS_PUBLIC_KEY_B64` | API and worker | Base64 of the PEM public key. Lets a process seal a key but never open one. |
+| `CREDENTIALS_PRIVATE_KEY_B64` | Worker only | Base64 of the PEM private key. Settings validation fails when `RUNTIME_ROLE=api`, `DEBUG=False` and this is set. |
+
+Both default to empty. Keep the private key in a secret manager and never log it.
+
 `MARKET_DATA_SOURCE` accepts `live` (real Coinbase prices, default), `simulated` (deterministic fake prices for tests and CI) or `replay`. The older `SIMULATION_MODE` is deprecated; when only it is set, `True` maps to `simulated` and anything else to `live`, with a warning.
 
 `replay` serves the newest stored candles for `MARKET_DATA_REPLAY_EXCHANGE` and does not step through time yet (planned for M4).
