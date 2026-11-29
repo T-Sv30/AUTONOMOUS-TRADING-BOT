@@ -1,0 +1,24 @@
+{
+  "error": [],
+  "result": {
+    "api_key_name": "my-api-key",
+    "api_key": "4/SDrDBcOOPnm3nPlNfEMMJDeRcIVqPz+QhRxIodyZbI9po/aVRiHsgX",
+    "nonce": "1772627060997",
+    "nonce_window": 0,
+    "iban": "AA88 N84G WOAK NMOI",
+    "valid_until": "0",
+    "query_from": "0",
+    "query_to": "0",
+    "created_time": "1772542900",
+    "modified_time": "1772543095",
+    "ip_allowlist": [
+      "203.0.113.7"
+    ],
+    "last_used": "1772627061",
+    "permissions": [
+      "query-funds",
+      "query-open-trades",
+      "modify-trades"
+    ]
+  }
+}

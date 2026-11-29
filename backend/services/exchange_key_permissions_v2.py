@@ -5,6 +5,10 @@ with a fixed message, chained with ``from None`` so no secret sits in
 ``__cause__`` or ``__context__``'s display.
 """
 
+import base64
+import binascii
+import hashlib
+import hmac
 import re
 import secrets
 import time
@@ -93,4 +97,68 @@ class CoinbaseAdvancedKeyChecker:
             can_withdraw=flags["can_transfer"],
             raw=[name for name, value in flags.items() if value],
             ip_allowlist=None,
+        )
+
+
+KRAKEN_BAD_ENCODING_MESSAGE = "Kraken API secret must be base64 text"
+KRAKEN_CHECK_FAILED_MESSAGE = "Kraken permission check failed"
+KRAKEN_KEY_INFO_PATH = "/0/private/GetApiKeyInfo"
+KRAKEN_WITHDRAW_PERMISSIONS = frozenset({"withdraw-funds", "add-withdraw-address", "update-withdraw-address"})
+
+
+def kraken_sign(url_path: str, nonce: str, postdata: str, secret_b64: str) -> str:
+    digest = hashlib.sha256((nonce + postdata).encode()).digest()
+    mac = hmac.new(base64.b64decode(secret_b64), url_path.encode() + digest, hashlib.sha512)
+    return base64.b64encode(mac.digest()).decode()
+
+
+class KrakenKeyChecker:
+    def __init__(self, session_factory=aiohttp.ClientSession, base_url: str = "https://api.kraken.com", timeout_seconds: float = 10.0):
+        self.session_factory = session_factory
+        self.base_url = base_url.rstrip("/")
+        self.timeout_seconds = timeout_seconds
+
+    async def check(self, api_key: str, api_secret: str) -> KeyPermissions:
+        if not isinstance(api_key, str) or not api_key or not isinstance(api_secret, str) or not api_secret:
+            raise KeyCheckError(KRAKEN_BAD_ENCODING_MESSAGE) from None
+        try:
+            base64.b64decode(api_secret, validate=True)
+        except (binascii.Error, ValueError):
+            raise KeyCheckError(KRAKEN_BAD_ENCODING_MESSAGE) from None
+        nonce = str(time.time_ns() // 1_000_000)
+        body = f"nonce={nonce}"
+        try:
+            signature = kraken_sign(KRAKEN_KEY_INFO_PATH, nonce, body, api_secret)
+            timeout = aiohttp.ClientTimeout(total=self.timeout_seconds)
+            async with self.session_factory(timeout=timeout) as session:
+                async with session.post(
+                    f"{self.base_url}{KRAKEN_KEY_INFO_PATH}",
+                    data=body.encode(),
+                    headers={
+                        "API-Key": api_key,
+                        "API-Sign": signature,
+                        "Content-Type": "application/x-www-form-urlencoded",
+                        "Accept": "application/json",
+                    },
+                    allow_redirects=False,
+                ) as response:
+                    status = response.status
+                    data = await response.json(content_type=None) if status == 200 else None
+        except Exception:
+            raise KeyCheckError(KRAKEN_CHECK_FAILED_MESSAGE) from None
+        if status != 200 or not isinstance(data, dict) or data.get("error") != []:
+            raise KeyCheckError(KRAKEN_CHECK_FAILED_MESSAGE) from None
+        result = data.get("result")
+        if not isinstance(result, dict):
+            raise KeyCheckError(KRAKEN_CHECK_FAILED_MESSAGE) from None
+        permissions, allowlist = result.get("permissions"), result.get("ip_allowlist")
+        for items in (permissions, allowlist):
+            if not isinstance(items, list) or not all(isinstance(item, str) for item in items):
+                raise KeyCheckError(KRAKEN_CHECK_FAILED_MESSAGE) from None
+        return KeyPermissions(
+            can_view="query-funds" in permissions,
+            can_trade="modify-trades" in permissions,
+            can_withdraw=bool(KRAKEN_WITHDRAW_PERMISSIONS.intersection(permissions)),
+            raw=list(permissions),
+            ip_allowlist=list(allowlist),
         )
