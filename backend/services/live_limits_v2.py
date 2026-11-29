@@ -32,7 +32,7 @@ from typing import Any
 from services.alert_service import AlertService
 from services.env_numbers_v2 import env_number
 from services.execution_control_v2 import ExecutionControlV2
-from services.ledger_service_v2 import LIVE_BOOK, book_filter
+from services.ledger_service_v2 import LIVE_BOOK, LedgerServiceV2
 from services.live_fill_recorder_v2 import UNITS_TOLERANCE, LiveFillRecorderV2, symbol_currencies
 from services.live_order_audit_service_v2 import LiveOrderAuditServiceV2
 from services.live_order_state_service_v2 import UNRESOLVED_STATES, LiveOrderState
@@ -202,7 +202,7 @@ class LiveLimitsServiceV2:
             logger.exception("could not release the live limits lock %s", lock.get("key"))
 
     async def _live_entries(self, user_id: str) -> list[dict[str, Any]]:
-        return await self.db.ledger_entries.find({"user_id": user_id, "book": book_filter(LIVE_BOOK)}, {"_id": 0}).to_list(None)
+        return await LedgerServiceV2(self.db).book_entries(user_id, LIVE_BOOK)
 
     async def _assert_fills_booked(self, user_id: str, booked_client_ids: set[str]) -> None:
         """R6: a live order that ended with a fill but has no live-book entry means the book is missing a fill."""

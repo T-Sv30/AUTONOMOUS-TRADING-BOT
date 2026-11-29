@@ -232,6 +232,11 @@ class LedgerServiceV2:
         query = {"user_id": user_id, "book": book_filter(book)}
         return await self.db.ledger_entries.find(query, {"_id": 0}).sort("created_at", -1).limit(limit).to_list(limit)
 
+    async def book_entries(self, user_id: str, book: str) -> list[dict[str, Any]]:
+        """Every entry of one book, oldest first, with no limit (the live limits need the whole live book)."""
+        query = {"user_id": user_id, "book": book_filter(book)}
+        return await self.db.ledger_entries.find(query, {"_id": 0}).sort("created_at", 1).to_list(None)
+
     async def symbol_entries(self, user_id: str, symbol: str, book: str) -> list[dict[str, Any]]:
         """Every entry of one symbol in one book, oldest first."""
         query = {"user_id": user_id, "book": book_filter(book), "symbol": symbol}
