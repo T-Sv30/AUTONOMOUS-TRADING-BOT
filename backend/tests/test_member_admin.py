@@ -259,12 +259,37 @@ async def test_suspended_status_alone_gives_403_with_an_unbumped_token():
             plain = await client.get("/api/bot-config", headers=headers)
             assert plain.status_code == 403, plain.text
             assert plain.json()["error"]["message"] == "Account suspended"
-            # Guarded by the scope middleware.
-            scoped = await client.get("/api/ops/readiness", headers=headers)
-            assert scoped.status_code == 403, scoped.text
-            assert scoped.json()["error"]["message"] == "Account suspended"
         finally:
             await cleanup(member)
+
+
+@pytest.mark.asyncio
+async def test_scope_middleware_alone_refuses_a_suspended_user():
+    """The handler has no auth dependency, so only the middleware's own suspended check can give this 403."""
+    from fastapi import FastAPI
+
+    from services.scope_enforcement_middleware_v2 import ScopeEnforcementMiddlewareV2
+
+    mini = FastAPI()
+    mini.add_middleware(ScopeEnforcementMiddlewareV2)
+
+    @mini.get("/api/ops/readiness")
+    async def readiness():
+        return {"ok": True}
+
+    async with client_from() as client:
+        member, headers = await make_member(client)
+    try:
+        transport = httpx.ASGITransport(app=mini, client=(random_ip(), 40000))
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as mini_client:
+            assert (await mini_client.get("/api/ops/readiness", headers=headers)).status_code == 200
+            await db.users.update_one({"id": member["id"]}, {"$set": {"status": "suspended"}})
+            response = await mini_client.get("/api/ops/readiness", headers=headers)
+        # token_version is unbumped and the token valid: without the middleware check this would be 200.
+        assert response.status_code == 403, response.text
+        assert response.json()["error"]["message"] == "Account suspended"
+    finally:
+        await cleanup(member)
 
 
 @pytest.mark.asyncio
