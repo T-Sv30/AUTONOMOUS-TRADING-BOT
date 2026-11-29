@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 
 # Statuses after which an order's cumulative fill no longer changes.
 FINAL_FILL_STATUSES = ("filled", "canceled")
+LIVE_LEDGER_ERROR_MESSAGE = "live fill could not be booked"
 
 
 class LiveTradingServiceV2:
@@ -468,12 +469,17 @@ class LiveTradingServiceV2:
                 trade_id = f"client_order:{order['client_order_id']}"
             else:
                 raise LiveLedgerError("filled live order carries no exchange or client order id")
+        # The exchange is part of the booked trade's unique identity, so it is always the adapter's own name, never
+        # a value from the order dict, which a later replay of the same trade might spell differently.
+        exchange = getattr(self.adapter, "adapter_name", None)
+        if not isinstance(exchange, str) or not exchange.strip():
+            raise LiveLedgerError("live adapter has no name to book its fills under")
         symbol = str(order.get("symbol") or "")
         quote_cost = float(order.get("notional_usd") or 0.0)
         price = float(order.get("filled_price") or 0.0) or quote_cost / units
         raw = order.get("raw_response") or {}
         return ExchangeFill(
-            exchange=str(order.get("exchange") or order.get("execution_adapter") or getattr(self.adapter, "adapter_name", "") or ""),
+            exchange=exchange,
             trade_id=str(trade_id),
             order_id=order.get("order_id"),
             client_order_id=order.get("client_order_id"),
@@ -499,7 +505,10 @@ class LiveTradingServiceV2:
                 return {"status": "nothing_to_record"}
             written = await LiveFillRecorderV2(self.db).record(user_id, fill, live_order_id)
         except Exception as exc:  # noqa: BLE001 - every booking failure must halt, not only LiveLedgerError
-            error = str(exc) if isinstance(exc, LiveLedgerError) else f"{type(exc).__name__}: {exc}"
+            # The raw text may carry connection strings or exchange URLs: it goes to the log only, never to Mongo,
+            # alerts or the response.
+            logger.exception("could not book the fill of live order %s", live_order_id)
+            error = f"{type(exc).__name__}: {LIVE_LEDGER_ERROR_MESSAGE}"
             return await self._halt_for_live_ledger(user_id=user_id, live_order_id=live_order_id, error=error)
         return {"status": "recorded" if written else "already_recorded", "trade_id": fill.trade_id, "entries": len(written or [])}
 
@@ -567,13 +576,34 @@ class LiveTradingServiceV2:
         }
 
     async def resolve_unknown(self, user_id: str, live_order_id: str) -> dict[str, Any]:
-        """Settle a submit_unknown order by looking it up by client order id. Never re-submits."""
+        """Settle a submit_unknown order by looking it up by client order id. Never re-submits.
+
+        Runs under the member's live_limits lock; when the lock cannot be taken the order stays submit_unknown.
+        """
         latest = await self.lifecycle.states.latest_transition(live_order_id)
         if not latest or latest.get("user_id") != user_id:
             return {"success": False, "status": "not_found", "live_order_id": live_order_id}
         if latest.get("state") != LiveOrderState.SUBMIT_UNKNOWN.value:
             return {"success": False, "status": "not_unknown", "live_order_id": live_order_id, "state": latest.get("state")}
 
+        # Booking a fill changes the member's live usage, so it happens under the live_limits lock like an order's
+        # own booking. A lock that cannot be taken leaves the order unresolved for the next attempt.
+        limits_lock = await self.limits.acquire_lock(user_id)
+        if not limits_lock.get("acquired"):
+            await self._audit(
+                {"user_id": user_id, "live_order_id": live_order_id, "client_order_id": latest.get("client_order_id"), "status": "resolve_deferred", "reason": "live limits lock busy"}
+            )
+            return {"success": False, "status": "submit_unknown", "live_order_id": live_order_id, "resolution": "limits_lock_busy"}
+        try:
+            return await self._resolve_unknown_locked(user_id, live_order_id)
+        finally:
+            await self.limits.release_lock(limits_lock)
+
+    async def _resolve_unknown_locked(self, user_id: str, live_order_id: str) -> dict[str, Any]:
+        latest = await self.lifecycle.states.latest_transition(live_order_id)
+        # Another resolve may have settled it while this one waited for the lock.
+        if not latest or latest.get("state") != LiveOrderState.SUBMIT_UNKNOWN.value:
+            return {"success": False, "status": "not_unknown", "live_order_id": live_order_id, "state": (latest or {}).get("state")}
         client_order_id = latest.get("client_order_id")
         base_audit = {"user_id": user_id, "live_order_id": live_order_id, "client_order_id": client_order_id}
         try:

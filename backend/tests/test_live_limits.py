@@ -844,7 +844,9 @@ async def test_limits_see_a_partial_fill_then_cancel(monkeypatch):
     fake_db, service = build_service(monkeypatch, exchange)
     await MongoIndexServiceV2(fake_db).ensure_indexes()
     service.limits.bid_for = bids({"BTC-USD": 50000.0})
-    fake_db.bot_configs.docs[0].update({"live_max_daily_notional_usd": 40.0, "live_max_open_exposure_usd": 40.0})
+    fake_db.bot_configs.docs[0].update(
+        {"live_max_order_notional_usd": 25.0, "live_max_daily_notional_usd": 40.0, "live_max_open_exposure_usd": 40.0}
+    )
     challenge = await LiveApprovalChallengeServiceV2(fake_db).create_challenge(user_id=SERVICE_USER, side="BUY", symbol="BTC-USD", notional_usd=25.0)
 
     first = await service.place_market_buy(SERVICE_USER, "BTC-USD", 25.0, approval_token=challenge["approval_token"], dry_run=False)

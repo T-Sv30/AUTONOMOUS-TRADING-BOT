@@ -34,7 +34,12 @@ def symbol_currencies(symbol: str) -> tuple[str, str]:
 
 
 class LiveFillRecorderV2:
-    """Writes exchange fills into the member's live ledger book. Paper balances are never touched."""
+    """Writes exchange fills into the member's live ledger book. Paper balances are never touched.
+
+    Rule for every live booking path: hold the member's live_limits:{user_id} lock (LiveLimitsServiceV2.acquire_lock)
+    around finalizing the order and calling record(), and never book without it. The live limits read usage under
+    that lock, so a fill booked outside it can slip past a limit check.
+    """
 
     def __init__(self, db):
         self.db = db

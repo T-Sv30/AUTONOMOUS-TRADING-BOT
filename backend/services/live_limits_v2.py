@@ -11,14 +11,19 @@ Accounting, all from the member's live ledger book and live orders:
   quote-currency buy fees, which no other entry charges. A base-currency buy fee is not subtracted: it already
   shrank the units against the full cost basis, so the mark shows it. Unrealized is, per open position,
   units x the exchange's current bid - cost basis.
-- Daily notional is the gross amount of today's live fills plus the requested notional of open orders that have
-  passed their risk check and have no fill booked yet (they may still trade).
-- Open exposure is the summed cost basis of open positions plus the notional of such pending buys.
+- Daily notional is the gross amount of today's live fills plus the pending notional of open orders that have
+  passed their risk check: the requested notional minus what is already booked for that client order id, floored
+  at 0 (the rest may still trade).
+- Open exposure is the summed cost basis of open positions plus the pending notional of such buys.
 - Orders today counts non-dry-run live orders of any outcome created since 00:00 UTC; open orders counts orders
   not in a terminal state (submit_unknown is open). The order being checked is left out of both and added
   as "+1" when comparing.
 
 Anything that cannot be computed exactly fails closed with "usage_unavailable".
+
+Read order: the open orders, then the fill transitions (R6), then the live book. Fills are booked after their order's
+final transition, so a fill booked while usage() reads is seen as pending, as missing (R6 fails closed) or as booked,
+and at worst counted twice, never not at all.
 
 A reduce-only exit is a SELL no larger than the member's open live position in that symbol minus the units of their
 other open (not final) sells in it. It skips the daily_loss check, and the pre-submit safety check waives the
@@ -59,6 +64,7 @@ LIMIT_SETTINGS = {
 }
 BREACH_NAMES = ("daily_loss", "daily_notional", "open_exposure", "orders_per_day", "open_orders")
 USAGE_UNAVAILABLE = "usage_unavailable"
+USAGE_UNAVAILABLE_MESSAGE = "live usage could not be computed"
 LIMITS_LOCK_TTL_SECONDS = 60
 LIMITS_LOCK_WAIT_SECONDS = 30.0
 LIMITS_LOCK_POLL_SECONDS = 0.05
@@ -214,11 +220,17 @@ class LiveLimitsServiceV2:
     async def _live_entries(self, user_id: str) -> list[dict[str, Any]]:
         return await LedgerServiceV2(self.db).book_entries(user_id, LIVE_BOOK)
 
-    async def _assert_fills_booked(self, user_id: str, booked_client_ids: set[str]) -> None:
-        """R6: a live order that ended with a fill but has no live-book entry means the book is missing a fill."""
-        transitions = await self.db.live_order_transitions.find(
+    async def _fill_transitions(self, user_id: str) -> list[dict[str, Any]]:
+        return await self.db.live_order_transitions.find(
             {"user_id": user_id, "state": {"$in": FILL_TRANSITION_STATES}}, {"_id": 0}
         ).to_list(None)
+
+    async def _assert_fills_booked(self, user_id: str, booked_client_ids: set[str]) -> None:
+        self._check_fills_booked(await self._fill_transitions(user_id), booked_client_ids)
+
+    @staticmethod
+    def _check_fills_booked(transitions: list[dict[str, Any]], booked_client_ids: set[str]) -> None:
+        """R6: a live order that ended with a fill but has no live-book entry means the book is missing a fill."""
         for transition in transitions:
             metadata = transition.get("metadata") or {}
             order = metadata.get("order") or {}
@@ -282,9 +294,25 @@ class LiveLimitsServiceV2:
         day_start = day_start_of(now)
         day_start_iso = day_start.isoformat()
 
+        # Orders before the live book: see the module docstring.
+        open_query: dict[str, Any] = {"user_id": user_id, "is_latest": True, "state": {"$in": sorted(UNRESOLVED_STATES)}}
+        today_query: dict[str, Any] = {"user_id": user_id, "sequence": 1, "created_at": {"$gte": day_start_iso}}
+        if exclude_order_id:
+            open_query["order_id"] = {"$ne": exclude_order_id}
+            today_query["order_id"] = {"$ne": exclude_order_id}
+        open_orders = await self.db.live_order_transitions.find(open_query, {"_id": 0}).to_list(None)
+        created_today = await self.db.live_order_transitions.find(today_query, {"_id": 0}).to_list(None)
+        fill_transitions = await self._fill_transitions(user_id)
+
         entries = await self._live_entries(user_id)
         booked_client_ids = {entry["client_order_id"] for entry in entries if entry.get("client_order_id")}
-        await self._assert_fills_booked(user_id, booked_client_ids)
+        self._check_fills_booked(fill_transitions, booked_client_ids)
+
+        booked_notional: dict[str, float] = {}
+        for entry in entries:
+            if entry.get("event_type") in ("BUY_FILL", "SELL_FILL") and entry.get("client_order_id"):
+                client_order_id = entry["client_order_id"]
+                booked_notional[client_order_id] = booked_notional.get(client_order_id, 0.0) + float(entry.get("amount_usd") or 0.0)
 
         realized = 0.0
         filled_notional_today = 0.0
@@ -319,20 +347,13 @@ class LiveLimitsServiceV2:
             unrealized += bid * position["base_units"] - position["cost_basis"]
             exposure += position["cost_basis"]
 
-        open_query: dict[str, Any] = {"user_id": user_id, "is_latest": True, "state": {"$in": sorted(UNRESOLVED_STATES)}}
-        today_query: dict[str, Any] = {"user_id": user_id, "sequence": 1, "created_at": {"$gte": day_start_iso}}
-        if exclude_order_id:
-            open_query["order_id"] = {"$ne": exclude_order_id}
-            today_query["order_id"] = {"$ne": exclude_order_id}
-        open_orders = await self.db.live_order_transitions.find(open_query, {"_id": 0}).to_list(None)
-        created_today = await self.db.live_order_transitions.find(today_query, {"_id": 0}).to_list(None)
-
         pending_notional = 0.0
         pending_buys = 0.0
         for order in open_orders:
-            if order.get("state") in PRE_RISK_STATES or order.get("client_order_id") in booked_client_ids:
+            if order.get("state") in PRE_RISK_STATES:
                 continue
-            notional = float(order.get("notional_usd") or 0.0)
+            # What is booked has traded and is counted above; only the rest of the request may still trade.
+            notional = max(0.0, float(order.get("notional_usd") or 0.0) - booked_notional.get(order.get("client_order_id"), 0.0))
             pending_notional += notional
             if str(order.get("side") or "").upper() == "BUY":
                 pending_buys += notional
@@ -391,9 +412,11 @@ class LiveLimitsServiceV2:
             if notional is None:
                 raise LiveLimitsError("order notional must be a positive number")
         except Exception as exc:  # noqa: BLE001 - any failure to compute usage fails closed
-            logger.warning("live limits usage unavailable for %s: %s: %s", user_id, type(exc).__name__, exc)
+            # The raw text may carry exchange URLs or parameters: it goes to the log only, never to Mongo or alerts.
+            logger.exception("live limits usage unavailable for %s", user_id)
             decision = LimitDecision(allowed=False, breached=[USAGE_UNAVAILABLE], usage=None, limits=limits)
-            await self._record_breach(user_id, symbol, side, notional_usd, now, decision, exclude_order_id, error=f"{type(exc).__name__}: {exc}")
+            error = f"{type(exc).__name__}: {USAGE_UNAVAILABLE_MESSAGE}"
+            await self._record_breach(user_id, symbol, side, notional_usd, now, decision, exclude_order_id, error=error)
             return decision
         reduce_only = await self.reduce_only_exit(user_id, symbol, side, base_units, exclude_order_id=exclude_order_id)
         breached = self.breaches(limits, usage, side, notional, reduce_only_exit=reduce_only)
