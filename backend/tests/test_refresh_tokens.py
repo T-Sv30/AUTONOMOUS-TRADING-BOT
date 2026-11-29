@@ -183,3 +183,22 @@ async def test_suspended_user_cannot_refresh():
             assert refreshed.status_code == 401, refreshed.text
         finally:
             await cleanup(admin["user"], member["user"])
+
+
+@pytest.mark.asyncio
+async def test_reuse_revokes_other_login_families_too():
+    async with client_from() as client_a, client_from() as client_b:
+        body = await signup_member(client_a, new_email(), PASSWORD)
+        try:
+            login_b = await client_b.post("/api/auth/login", json={"email": body["user"]["email"], "password": PASSWORD})
+            assert login_b.status_code == 200, login_b.text
+            token_b = client_b.cookies.get(COOKIE)
+            assert token_b
+            token_a = client_a.cookies.get(COOKIE)
+            assert (await client_a.post("/api/auth/refresh")).status_code == 200
+            assert (await client_a.post("/api/auth/refresh", headers=with_cookie(token_a))).status_code == 401
+            other = await client_b.post("/api/auth/refresh", headers=with_cookie(token_b))
+            assert other.status_code == 401, other.text
+            assert (await client_b.get("/api/bot-config", headers=bearer(login_b.json()))).status_code == 401
+        finally:
+            await cleanup(body["user"])

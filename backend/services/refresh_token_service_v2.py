@@ -49,7 +49,8 @@ class RefreshTokenServiceV2:
         if claimed is None:
             existing = await self.db.refresh_tokens.find_one({"token_hash": token_hash})
             if existing and existing.get("used_at") is not None:
-                await self.revoke_family(existing["family_id"])
+                # Two parties hold this token: end every session of the user, not just this family.
+                await self.revoke_user(existing["user_id"])
                 await self.db.users.update_one({"id": existing["user_id"]}, {"$inc": {"token_version": 1}})
             return None
         user = await self.db.users.find_one({"id": claimed["user_id"]}, {"_id": 0, "status": 1})
