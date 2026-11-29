@@ -10,8 +10,8 @@ import pytest
 from fakes import FakeDB
 from test_bot_config_validation import signed_up_client
 from test_live_fill_recorder import FILLED_BUY
+from test_live_unknown_outcome_v2 import TIMEOUT, FakeExchange, FakeResponse, build_service, place_buy
 from test_live_unknown_outcome_v2 import USER as SERVICE_USER
-from test_live_unknown_outcome_v2 import FakeExchange, FakeResponse, build_service, place_buy
 
 from app_state import db as mongo_db
 from services.coinbase_live_execution_adapter_v2 import CoinbaseLiveExecutionError
@@ -728,3 +728,187 @@ async def test_live_order_route_lets_only_a_reduce_only_sell_past_the_daily_loss
     buy = {"symbol": "BTC-USD", "notional_usd": 1.0, "base_units": 0.001, "dry_run": False}
     assert (await middleware.verify_live_pre_submit_safety(user, "/api/live-trading/market-buy", buy)).status_code == 409
     assert (await middleware.verify_live_pre_submit_safety(user)).status_code == 409
+
+
+# --- Batch A gate fix round 1 ---------------------------------------------------------------------------------------
+
+# Coinbase cancelled these market buys after part of each had traded.
+CANCELED_PARTIAL = {"id": "ex-cancel-1", "status": "canceled", "filled_size": "0.0001", "executed_value": "5.0", "fill_fees": "0.005", "product_id": "BTC-USD", "side": "buy"}
+CANCELED_AFTER_PARTIAL = {"id": "ex-partial-1", "status": "canceled", "filled_size": "0.0005", "executed_value": "25", "fill_fees": "0.125", "product_id": "BTC-USD", "side": "buy"}
+FAKE_SECRET = "FAKE-SECRET-7f3a9c"
+
+
+class ResolveAfterRead:
+    """Runs an action once, right after the n-th read of the live orders or the live book made while counting."""
+
+    def __init__(self, db, n: int, action):
+        self.n = n
+        self.action = action
+        self.reads = 0
+        self.done = False
+        self.counting = False
+        for name in ("live_order_transitions", "ledger_entries"):
+            collection = getattr(db, name)
+            collection.find = self._wrap(collection.find)
+
+    def _wrap(self, find):
+        hook = self
+
+        def wrapped(*args, **kwargs):
+            cursor = find(*args, **kwargs)
+            if not hook.counting:
+                return cursor
+            to_list = cursor.to_list
+
+            async def to_list_then_act(limit=None):
+                docs = await to_list(limit)
+                hook.reads += 1
+                if hook.reads == hook.n and not hook.done:
+                    hook.done = True
+                    hook.counting = False
+                    await hook.action()
+                return docs
+
+            cursor.to_list = to_list_then_act
+            return cursor
+
+        return wrapped
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("after_read", [1, 2, 3, 4])
+async def test_a_cancelled_partial_fill_resolved_during_a_limit_check_is_counted(monkeypatch, after_read):
+    """I-1: the resolve lands between any two reads of one usage(); that usage still counts the 5 USD fill, or fails closed."""
+    from services.live_limits_v2 import LiveLimitsError, LiveLimitsServiceV2
+
+    exchange = FakeExchange(post_outcome=TIMEOUT, get_outcome=FakeResponse(200, CANCELED_PARTIAL))
+    fake_db, service = build_service(monkeypatch, exchange)
+    await place_buy(fake_db, service)
+    order_id = fake_db.live_order_transitions.docs[0]["order_id"]
+    limits = LiveLimitsServiceV2(fake_db, bids({"BTC-USD": 50000.0}))
+    resolved = {}
+
+    async def resolve():
+        resolved.update(await service.resolve_unknown(SERVICE_USER, order_id))
+
+    hook = ResolveAfterRead(fake_db, after_read, resolve)
+    hook.counting = True
+    try:
+        usage = await limits.usage(SERVICE_USER, datetime.now(UTC))
+    except LiveLimitsError:
+        usage = None  # failing closed is safe too
+    hook.counting = False
+
+    assert hook.done, "the resolve never ran"
+    assert resolved.get("status") == "canceled", resolved
+    assert resolved["live_ledger"]["status"] == "recorded", resolved
+    if usage is not None:
+        assert usage.daily_notional_usd >= 5.0, usage
+        assert usage.open_exposure_usd >= 5.0, usage
+
+
+@pytest.mark.asyncio
+async def test_resolve_unknown_does_not_book_while_the_limits_lock_is_held_elsewhere(monkeypatch):
+    """I-1: every live booking holds the member's live_limits lock; one that cannot take it leaves the order unresolved."""
+    exchange = FakeExchange(post_outcome=TIMEOUT, get_outcome=FakeResponse(200, CANCELED_PARTIAL))
+    fake_db, service = build_service(monkeypatch, exchange)
+    await MongoIndexServiceV2(fake_db).ensure_indexes()  # the unique lock key, as in Mongo
+    await place_buy(fake_db, service)
+    order_id = fake_db.live_order_transitions.docs[0]["order_id"]
+    service.limits.lock_wait_seconds = 0.05
+    held = {"key": f"live_limits:{SERVICE_USER}", "expires_at": "2999-01-01T00:00:00+00:00", "updated_at": "elsewhere"}
+    fake_db.execution_locks.docs.append(held)
+
+    deferred = await service.resolve_unknown(SERVICE_USER, order_id)
+
+    assert deferred["success"] is False, deferred
+    assert deferred["status"] == "submit_unknown"
+    assert (await LiveOrderStateServiceV2(fake_db).latest_transition(order_id))["state"] == "submit_unknown"
+    assert [entry for entry in fake_db.ledger_entries.docs if entry.get("book") == "live"] == []
+    assert [halt["reason"] for halt in user_halts(fake_db, SERVICE_USER)] == [service.unknown_outcome_halt_reason(order_id)]
+    assert fake_db.execution_locks.docs == [held]  # the other holder's lock is untouched
+
+    fake_db.execution_locks.docs.clear()
+    resolved = await service.resolve_unknown(SERVICE_USER, order_id)
+
+    assert resolved["status"] == "canceled", resolved
+    assert resolved["live_ledger"]["status"] == "recorded"
+    assert user_halts(fake_db, SERVICE_USER) == []
+    assert fake_db.execution_locks.docs == []
+
+
+@pytest.mark.asyncio
+async def test_limits_see_a_partial_fill_then_cancel(monkeypatch):
+    """I-2: a market buy cancelled after a 25 USD partial fill counts 25, not the request and not nothing."""
+    exchange = FakeExchange(post_outcome=FakeResponse(200, CANCELED_AFTER_PARTIAL))
+    fake_db, service = build_service(monkeypatch, exchange)
+    await MongoIndexServiceV2(fake_db).ensure_indexes()
+    service.limits.bid_for = bids({"BTC-USD": 50000.0})
+    fake_db.bot_configs.docs[0].update({"live_max_daily_notional_usd": 40.0, "live_max_open_exposure_usd": 40.0})
+    challenge = await LiveApprovalChallengeServiceV2(fake_db).create_challenge(user_id=SERVICE_USER, side="BUY", symbol="BTC-USD", notional_usd=25.0)
+
+    first = await service.place_market_buy(SERVICE_USER, "BTC-USD", 25.0, approval_token=challenge["approval_token"], dry_run=False)
+
+    assert first["status"] == "canceled", first
+    assert first["live_ledger"]["status"] == "recorded", first
+    usage = await service.limits.usage(SERVICE_USER, datetime.now(UTC))
+    assert usage.daily_notional_usd == 25.0
+    assert usage.open_exposure_usd == 25.0
+    assert usage.realized_pnl_usd == pytest.approx(-0.125)
+    assert usage.open_orders == 0
+
+    # 20 more fits under the member's 40 USD limits only if the cancelled order's 25 is not counted.
+    follow_up = await LiveApprovalChallengeServiceV2(fake_db).create_challenge(user_id=SERVICE_USER, side="BUY", symbol="BTC-USD", notional_usd=20.0)
+    second = await service.place_market_buy(SERVICE_USER, "BTC-USD", 20.0, approval_token=follow_up["approval_token"], dry_run=False)
+
+    assert second["status"] == "blocked", second
+    assert second["risk_decision"]["metadata"]["live_limits"]["breached"] == ["daily_notional", "open_exposure"]
+    assert len(exchange.posts) == 1
+
+
+@pytest.mark.asyncio
+async def test_pending_notional_of_a_part_filled_open_order_is_its_unfilled_remainder(monkeypatch):
+    """M-1: an open order with part of its fill booked still holds back what may yet trade, never less than 0."""
+    from services.live_limits_v2 import LiveLimitsServiceV2
+
+    monkeypatch.setenv("LIVE_MAX_OPEN_ORDERS", "5")
+    db = FakeDB()
+    states = LiveOrderStateServiceV2(db)
+
+    async def open_buy(notional: float, booked: float) -> None:
+        order = await states.create_order(
+            user_id=USER, symbol="BTC-USD", side="BUY", notional_usd=notional, client_order_id=f"part-{len(db.live_order_transitions.docs)}"
+        )
+        for state in ("gate_checked", "risk_checked", "approved", "submitted", "acknowledged"):
+            await states.transition(order_id=order["order_id"], next_state=state, reason="seeded")
+        seed_position(db, booked, 50000.0, client_order_id=order["client_order_id"])
+
+    await open_buy(10.0, 4.0)  # 6 of the 10 may still trade
+    await open_buy(10.0, 12.0)  # booked more than requested: nothing is left pending
+
+    usage = await LiveLimitsServiceV2(db, bids({"BTC-USD": 50000.0})).usage(USER, NOW)
+
+    assert usage.open_orders == 2
+    assert usage.daily_notional_usd == pytest.approx(16.0 + 6.0)
+    assert usage.open_exposure_usd == pytest.approx(16.0 + 6.0)
+
+
+@pytest.mark.asyncio
+async def test_a_usage_failure_keeps_exception_text_out_of_the_audit_and_the_alert():
+    """M-3: only the exception's class and a fixed message reach Mongo and the alert."""
+    from services.live_limits_v2 import LiveLimitsServiceV2
+
+    async def leaky_bid(symbol):
+        raise ConnectionError(f"GET https://api.exchange.example/ticker?apikey={FAKE_SECRET} failed")
+
+    db = FakeDB()
+    seed_position(db, 5.0, 100.0, created_at=YESTERDAY)
+
+    decision = await LiveLimitsServiceV2(db, leaky_bid).check(USER, "BTC-USD", "BUY", 1.0, NOW)
+
+    assert decision.breached == ["usage_unavailable"]
+    audit = next(audit for audit in db.live_order_audits.docs if audit["status"] == "live_limit_breached")
+    alert = next(alert for alert in db.alerts.docs if alert["type"] == "live_limit_breached")
+    assert audit["error"].startswith("ConnectionError")
+    assert FAKE_SECRET not in repr(audit)
+    assert FAKE_SECRET not in repr(alert)

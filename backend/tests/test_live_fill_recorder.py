@@ -316,3 +316,76 @@ async def test_a_ledger_write_failure_during_a_live_buy_halts_the_member(monkeyp
     assert [halt["reason"] for halt in active_user_halts(fake_db)] == [service.live_ledger_halt_reason(result["live_order_id"])]
     assert any(alert["type"] == "live_ledger_error" and alert["severity"] == "critical" for alert in fake_db.alerts.docs)
     assert any((audit.get("live_ledger") or {}).get("status") == "halted" for audit in fake_db.live_order_audits.docs)
+
+
+# --- Batch A gate fix round 1 ---------------------------------------------------------------------------------------
+
+FAKE_SECRET = "FAKE-SECRET-7f3a9c"
+
+
+async def filled_buy(self, symbol, notional_usd, client_order_id=None, dry_run=False):
+    # The order dict names some other exchange; only the adapter's own name may be booked.
+    return {
+        "success": True,
+        "status": "filled",
+        "order_id": "ex-pin-1",
+        "client_order_id": client_order_id,
+        "symbol": symbol,
+        "side": "BUY",
+        "base_units": 0.0002,
+        "notional_usd": 10.0,
+        "fee_usd": 0.01,
+        "exchange": "some-other-exchange",
+        "execution_adapter": "some-other-adapter",
+    }
+
+
+class NamedAdapter:
+    adapter_name = "coinbase_exchange_v2"
+    place_market_buy = filled_buy
+
+
+class NamelessAdapter:
+    place_market_buy = filled_buy
+
+
+@pytest.mark.asyncio
+async def test_a_live_fill_is_booked_under_the_adapters_own_name(monkeypatch):
+    fake_db, service = build_service(monkeypatch, FakeExchange(post_outcome=FakeResponse(200, FILLED_BUY)))
+    service.adapter = NamedAdapter()
+
+    result = await place_buy(fake_db, service)
+
+    assert result["live_ledger"]["status"] == "recorded", result
+    assert {entry["exchange"] for entry in live_entries(fake_db)} == {"coinbase_exchange_v2"}
+
+
+@pytest.mark.asyncio
+async def test_a_fill_from_an_adapter_without_a_name_is_not_booked_and_halts(monkeypatch):
+    fake_db, service = build_service(monkeypatch, FakeExchange(post_outcome=FakeResponse(200, FILLED_BUY)))
+    service.adapter = NamelessAdapter()
+
+    result = await place_buy(fake_db, service)
+
+    assert result["live_ledger"]["status"] == "halted", result
+    assert live_entries(fake_db) == []
+    assert [halt["reason"] for halt in active_user_halts(fake_db)] == [service.live_ledger_halt_reason(result["live_order_id"])]
+
+
+@pytest.mark.asyncio
+async def test_a_booking_failure_keeps_exception_text_out_of_the_audit_the_alert_and_the_response(monkeypatch):
+    exchange = FakeExchange(post_outcome=FakeResponse(200, FILLED_BUY))
+    fake_db, service = build_service(monkeypatch, exchange)
+
+    async def leaky_insert(doc):
+        raise ConnectionError(f"mongodb://bot:{FAKE_SECRET}@db.example/ledger write failed")
+
+    fake_db.ledger_entries.insert_one = leaky_insert
+
+    result = await place_buy(fake_db, service)
+
+    assert result["live_ledger"]["status"] == "halted", result
+    assert result["live_ledger"]["error"].startswith("ConnectionError")
+    assert FAKE_SECRET not in repr(result)
+    assert FAKE_SECRET not in repr(fake_db.live_order_audits.docs)
+    assert FAKE_SECRET not in repr(fake_db.alerts.docs)
