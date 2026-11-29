@@ -62,10 +62,12 @@ class LiveRiskDecisionServiceV2:
         user_config: dict[str, Any] | None = None,
         live_order_id: str | None = None,
         enforce_live_limits: bool = False,
+        base_units: float | None = None,
     ) -> dict[str, Any]:
         """Per-order checks, then, when enforce_live_limits, the cumulative live limits (services/live_limits_v2.py).
 
         Live limits need live_limits (a LiveLimitsServiceV2) and a held limits_lock; either missing blocks the order.
+        base_units is a sell's size, which the live limits use to recognise a reduce-only exit.
         """
         checks = [
             {"name": "positive_notional", "passed": float(notional_usd) > 0, "reason": "order notional must be positive"},
@@ -86,6 +88,7 @@ class LiveRiskDecisionServiceV2:
                 user_config=user_config,
                 live_order_id=live_order_id,
                 metadata=metadata,
+                base_units=base_units,
             ))
         return await self.decide(
             user_id=user_id,
@@ -109,6 +112,7 @@ class LiveRiskDecisionServiceV2:
         user_config: dict[str, Any] | None,
         live_order_id: str | None,
         metadata: dict[str, Any],
+        base_units: float | None = None,
     ) -> dict[str, Any]:
         if live_limits is None:
             return {"name": "live_limits", "passed": False, "reason": "live limits are not configured for this order"}
@@ -122,6 +126,7 @@ class LiveRiskDecisionServiceV2:
             datetime.now(UTC),
             user_config=user_config,
             exclude_order_id=live_order_id,
+            base_units=base_units,
         )
         metadata["live_limits"] = result.to_dict()
         if result.allowed:

@@ -19,6 +19,11 @@ Accounting, all from the member's live ledger book and live orders:
   as "+1" when comparing.
 
 Anything that cannot be computed exactly fails closed with "usage_unavailable".
+
+A reduce-only exit is a SELL no larger than the member's open live position in that symbol minus the units of their
+other open (not final) sells in it. It skips the daily_loss check, and the pre-submit safety check waives the
+daily-loss halt for it, so a position that is down more than the cap can still be closed. Every other limit still
+applies. If the position or the open sells cannot be read exactly, the sell is not treated as reduce-only.
 """
 
 import asyncio
@@ -36,7 +41,11 @@ from services.ledger_service_v2 import LIVE_BOOK, LedgerServiceV2
 from services.live_fill_recorder_v2 import UNITS_TOLERANCE, LiveFillRecorderV2, symbol_currencies
 from services.live_order_audit_service_v2 import LiveOrderAuditServiceV2
 from services.live_order_state_service_v2 import UNRESOLVED_STATES, LiveOrderState
-from services.live_pre_submit_safety_service_v2 import LivePreSubmitSafetyServiceV2
+from services.live_pre_submit_safety_service_v2 import (
+    DAILY_LOSS_HALT_CREATED_BY,
+    DAILY_LOSS_HALT_REASON,
+    LivePreSubmitSafetyServiceV2,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +59,6 @@ LIMIT_SETTINGS = {
 }
 BREACH_NAMES = ("daily_loss", "daily_notional", "open_exposure", "orders_per_day", "open_orders")
 USAGE_UNAVAILABLE = "usage_unavailable"
-DAILY_LOSS_HALT_REASON = "live daily loss limit reached"
 LIMITS_LOCK_TTL_SECONDS = 60
 LIMITS_LOCK_WAIT_SECONDS = 30.0
 LIMITS_LOCK_POLL_SECONDS = 0.05
@@ -153,6 +161,7 @@ class LimitDecision:
     breached: list[str]
     usage: LiveUsage | None
     limits: LiveLimits | None = None
+    reduce_only_exit: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -160,6 +169,7 @@ class LimitDecision:
             "breached": list(self.breached),
             "usage": asdict(self.usage) if self.usage else None,
             "limits": asdict(self.limits) if self.limits else None,
+            "reduce_only_exit": self.reduce_only_exit,
         }
 
 
@@ -226,6 +236,47 @@ class LiveLimitsServiceV2:
         if bid is None:
             raise LiveLimitsError(f"no usable bid for {symbol}")
         return bid
+
+    async def reduce_only_exit(
+        self, user_id: str, symbol: str, side: str, base_units: Any, *, exclude_order_id: str | None = None
+    ) -> bool:
+        """Whether this order is a SELL of at most the member's live position in symbol minus their other open sells.
+
+        Fails closed: any read error, an unbooked fill, or an open sell of unknown size gives False.
+        """
+        if str(side).upper().strip() != "SELL":
+            return False
+        units = positive_number(base_units)
+        if units is None:
+            return False
+        try:
+            symbol_key = str(symbol).upper().strip()
+            entries = await self._live_entries(user_id)
+            await self._assert_fills_booked(user_id, {entry["client_order_id"] for entry in entries if entry.get("client_order_id")})
+            held = float(LiveFillRecorderV2._position_from([entry for entry in entries if entry.get("symbol") == symbol_key])["base_units"])
+            query: dict[str, Any] = {
+                "user_id": user_id,
+                "is_latest": True,
+                "state": {"$in": sorted(UNRESOLVED_STATES)},
+                "symbol": symbol_key,
+                "side": "SELL",
+            }
+            if exclude_order_id:
+                query["order_id"] = {"$ne": exclude_order_id}
+            open_sells = await self.db.live_order_transitions.find(query, {"_id": 0}).to_list(None)
+            reserved = 0.0
+            for order in open_sells:
+                size = positive_number(order.get("base_units"))
+                if size is None:
+                    raise LiveLimitsError(f"open live sell {order.get('order_id')} has no readable size")
+                reserved += size
+            free = held - reserved
+            if not math.isfinite(free):
+                raise LiveLimitsError("free live position is not a finite number")
+        except Exception as exc:  # noqa: BLE001 - a position that cannot be read is never reduce-only
+            logger.warning("live position unavailable for a reduce-only check of %s: %s: %s", user_id, type(exc).__name__, exc)
+            return False
+        return round(units, 12) <= round(free, 12)
 
     async def usage(self, user_id: str, now: datetime, *, exclude_order_id: str | None = None) -> LiveUsage:
         day_start = day_start_of(now)
@@ -302,10 +353,10 @@ class LiveLimitsServiceV2:
         )
 
     @staticmethod
-    def breaches(limits: LiveLimits, usage: LiveUsage, side: str, notional_usd: float) -> list[str]:
+    def breaches(limits: LiveLimits, usage: LiveUsage, side: str, notional_usd: float, *, reduce_only_exit: bool = False) -> list[str]:
         notional = float(notional_usd)
         breached = []
-        if usage.daily_loss_usd >= limits.max_daily_loss_usd:
+        if not reduce_only_exit and usage.daily_loss_usd >= limits.max_daily_loss_usd:
             breached.append("daily_loss")
         if usage.daily_notional_usd + notional > limits.max_daily_notional_usd:
             breached.append("daily_notional")
@@ -327,7 +378,9 @@ class LiveLimitsServiceV2:
         *,
         user_config: Mapping[str, Any] | None = None,
         exclude_order_id: str | None = None,
+        base_units: Any = None,
     ) -> LimitDecision:
+        """base_units is the sell's size; with it a reduce-only exit (see the module docstring) skips daily_loss."""
         limits = None
         try:
             if user_config is None:
@@ -342,23 +395,56 @@ class LiveLimitsServiceV2:
             decision = LimitDecision(allowed=False, breached=[USAGE_UNAVAILABLE], usage=None, limits=limits)
             await self._record_breach(user_id, symbol, side, notional_usd, now, decision, exclude_order_id, error=f"{type(exc).__name__}: {exc}")
             return decision
-        breached = self.breaches(limits, usage, side, notional)
-        decision = LimitDecision(allowed=not breached, breached=breached, usage=usage, limits=limits)
+        reduce_only = await self.reduce_only_exit(user_id, symbol, side, base_units, exclude_order_id=exclude_order_id)
+        breached = self.breaches(limits, usage, side, notional, reduce_only_exit=reduce_only)
+        decision = LimitDecision(allowed=not breached, breached=breached, usage=usage, limits=limits, reduce_only_exit=reduce_only)
         if breached:
             await self._record_breach(user_id, symbol, side, notional, now, decision, exclude_order_id)
+        if reduce_only:
+            await self._record_reduce_only_exit(user_id, symbol, notional, base_units, decision, exclude_order_id)
         return decision
+
+    async def _record_reduce_only_exit(
+        self, user_id: str, symbol: str, notional_usd: float, base_units: Any, decision: LimitDecision, live_order_id: str | None
+    ) -> None:
+        """Audit every reduce-only exit, marking whether it was let past a daily loss over the cap. Best effort."""
+        daily_loss_waived = bool(decision.usage and decision.limits and decision.usage.daily_loss_usd >= decision.limits.max_daily_loss_usd)
+        try:
+            await LiveOrderAuditServiceV2(self.db).append(
+                {
+                    "user_id": user_id,
+                    "status": "live_limit_reduce_only_exit",
+                    "reduce_only_exit": True,
+                    "daily_loss_waived": daily_loss_waived,
+                    "symbol": symbol,
+                    "side": "SELL",
+                    "notional_usd": notional_usd,
+                    "base_units": base_units,
+                    "live_order_id": live_order_id,
+                    **decision.to_dict(),
+                }
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("could not audit the reduce-only exit for %s", user_id)
 
     async def _daily_loss_halt(self, user_id: str, now: datetime) -> dict[str, Any] | None:
         """One member-scoped halt per UTC day; it lapses at the next 00:00 UTC unless an admin releases it first."""
         expires_at = next_day_start(now).isoformat()
         existing = await self.db.live_halts.find_one(
-            {"scope": "user", "user_id": user_id, "active": True, "reason": DAILY_LOSS_HALT_REASON, "expires_at": expires_at},
+            {
+                "scope": "user",
+                "user_id": user_id,
+                "active": True,
+                "reason": DAILY_LOSS_HALT_REASON,
+                "created_by": DAILY_LOSS_HALT_CREATED_BY,
+                "expires_at": expires_at,
+            },
             {"_id": 0},
         )
         if existing:
             return existing
         return await self.safety.create_halt(
-            user_id=user_id, scope="user", reason=DAILY_LOSS_HALT_REASON, created_by="live_limits", expires_at=expires_at
+            user_id=user_id, scope="user", reason=DAILY_LOSS_HALT_REASON, created_by=DAILY_LOSS_HALT_CREATED_BY, expires_at=expires_at
         )
 
     async def _record_breach(

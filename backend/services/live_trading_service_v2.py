@@ -307,6 +307,7 @@ class LiveTradingServiceV2:
             reference_price=reference_price,
             limits=self.limits,
             limits_lock=limits_lock,
+            base_units=base_units,
         )
 
         audit = await self._audit(
@@ -343,10 +344,13 @@ class LiveTradingServiceV2:
             approval_token=approval_token,
         )
 
+        # Proven under the limits lock, which is still held, so the position cannot change before submit.
+        reduce_only_exit = bool(((risk_decision.get("metadata") or {}).get("live_limits") or {}).get("reduce_only_exit"))
         pre_submit = await self.lifecycle.pre_submit_checked(
             user_id=user_id,
             live_order_id=live_order_id,
             dry_run=dry_run,
+            reduce_only_exit=reduce_only_exit,
         )
         if not pre_submit.get("allowed"):
             await self._audit(

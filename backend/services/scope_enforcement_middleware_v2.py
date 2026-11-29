@@ -8,10 +8,12 @@ from app_state import db
 from auth_core import token_version_matches, verify_token
 from services.api_errors_v2 import error_envelope
 from services.authorization_v2 import Scope, effective_scopes, has_scope, is_admin
+from services.live_limits_v2 import LiveLimitsServiceV2
 from services.live_pre_submit_safety_service_v2 import LivePreSubmitSafetyServiceV2
 from services.request_context_v2 import get_request_id
 
-LIVE_ORDER_PATHS = {"/api/live-trading/market-buy", "/api/live-trading/market-sell"}
+MARKET_SELL_PATH = "/api/live-trading/market-sell"
+LIVE_ORDER_PATHS = {"/api/live-trading/market-buy", MARKET_SELL_PATH}
 
 # These routes use the operator's single global exchange key. Until per-member keys (M3) they are admin-only.
 OPERATOR_KEY_PREFIXES = ("/api/live-readonly/", "/api/live-trading/", "/api/live-approvals")
@@ -119,8 +121,15 @@ class ScopeEnforcementMiddlewareV2(BaseHTTPMiddleware):
         user["effective_scopes"] = sorted(effective_scopes(user))
         return user
 
-    async def verify_live_pre_submit_safety(self, user: dict) -> JSONResponse | None:
-        result = await LivePreSubmitSafetyServiceV2(db).safe_check(user["id"])
+    async def verify_live_pre_submit_safety(self, user: dict, path: str | None = None, body: dict | None = None) -> JSONResponse | None:
+        # A reduce-only exit (a sell no larger than the free live position) is not stopped by the daily-loss halt;
+        # the service checks it again under the member's limits lock before anything is sent.
+        reduce_only_exit = False
+        if path == MARKET_SELL_PATH and isinstance(body, dict):
+            reduce_only_exit = await LiveLimitsServiceV2(db, bid_for=None).reduce_only_exit(
+                user["id"], body.get("symbol", "BTC-USD"), "SELL", body.get("base_units")
+            )
+        result = await LivePreSubmitSafetyServiceV2(db).safe_check(user["id"], reduce_only_exit=reduce_only_exit)
         if not result.get("allowed"):
             return self.auth_error(409, "CONFLICT", str(result.get("reason", "live pre-submit safety check failed")))
         return None
@@ -152,7 +161,7 @@ class ScopeEnforcementMiddlewareV2(BaseHTTPMiddleware):
             return self.auth_error(403, "FORBIDDEN", OPERATOR_KEY_ADMIN_ONLY_MESSAGE)
 
         if self.is_non_dry_run_live_order(request.method, request.url.path, parsed_body):
-            safety_error = await self.verify_live_pre_submit_safety(user)
+            safety_error = await self.verify_live_pre_submit_safety(user, request.url.path, parsed_body)
             if safety_error:
                 return safety_error
 

@@ -4,6 +4,11 @@ from typing import Any
 
 from services.live_order_state_service_v2 import LiveOrderStateServiceV2
 
+# The halt services/live_limits_v2.py creates on a daily-loss breach. Only a halt with both this reason and this
+# creator is waived for a reduce-only exit; any other halt, including one an admin writes with the same words, blocks it.
+DAILY_LOSS_HALT_REASON = "live daily loss limit reached"
+DAILY_LOSS_HALT_CREATED_BY = "live_limits"
+
 
 class LivePreSubmitSafetyError(RuntimeError):
     pass
@@ -34,21 +39,24 @@ class LivePreSubmitSafetyServiceV2:
         except ValueError:
             return 300
 
-    async def halt_record(self, user_id: str, now: datetime | None = None) -> dict[str, Any] | None:
+    async def halt_record(self, user_id: str, now: datetime | None = None, *, reduce_only_exit: bool = False) -> dict[str, Any] | None:
         """The newest active halt that blocks this member's orders.
 
         A halt whose expires_at has passed counts as released here, the order gate, though it stays active for
         display. expires_at is an ISO-8601 UTC string like created_at, so the query compares it as a string.
+
+        With reduce_only_exit (a sell the live limits proved is no larger than the member's free position), the
+        daily-loss halt alone is waived, so a losing position can still be closed. Every other halt still blocks.
         """
         now_iso = (now or self.utc_now()).astimezone(UTC).isoformat()
+        conditions: list[dict[str, Any]] = [
+            {"$or": [{"scope": "global"}, {"scope": "user", "user_id": user_id}]},
+            {"$or": [{"expires_at": {"$exists": False}}, {"expires_at": None}, {"expires_at": {"$gt": now_iso}}]},
+        ]
+        if reduce_only_exit:
+            conditions.append({"$or": [{"reason": {"$ne": DAILY_LOSS_HALT_REASON}}, {"created_by": {"$ne": DAILY_LOSS_HALT_CREATED_BY}}]})
         return await self.db.live_halts.find_one(
-            {
-                "$and": [
-                    {"$or": [{"scope": "global"}, {"scope": "user", "user_id": user_id}]},
-                    {"$or": [{"expires_at": {"$exists": False}}, {"expires_at": None}, {"expires_at": {"$gt": now_iso}}]},
-                ],
-                "active": True,
-            },
+            {"$and": conditions, "active": True},
             {"_id": 0},
             sort=[("created_at", -1)],
         )
@@ -68,7 +76,7 @@ class LivePreSubmitSafetyServiceV2:
         except ValueError:
             return None
 
-    async def check(self, user_id: str, exclude_order_id: str | None = None) -> dict[str, Any]:
+    async def check(self, user_id: str, exclude_order_id: str | None = None, *, reduce_only_exit: bool = False) -> dict[str, Any]:
         checks = []
 
         async def add(name: str, passed: bool, reason: str, metadata: dict[str, Any] | None = None):
@@ -76,8 +84,13 @@ class LivePreSubmitSafetyServiceV2:
             if not passed:
                 raise LivePreSubmitSafetyError(reason)
 
-        halt = await self.halt_record(user_id)
-        await add("no_active_halt", not bool(halt), "active live trading halt blocks order submission", {"halt": halt or {}})
+        halt = await self.halt_record(user_id, reduce_only_exit=reduce_only_exit)
+        await add(
+            "no_active_halt",
+            not bool(halt),
+            "active live trading halt blocks order submission",
+            {"halt": halt or {}, "reduce_only_exit": bool(reduce_only_exit)},
+        )
 
         unresolved = await self.orders.latest_unresolved_for_user(user_id, exclude_order_id=exclude_order_id)
         await add("no_unresolved_live_order", not bool(unresolved), "unresolved live order blocks new live order submission", {"order": unresolved or {}})
@@ -102,9 +115,9 @@ class LivePreSubmitSafetyServiceV2:
 
         return {"allowed": True, "checks": checks}
 
-    async def safe_check(self, user_id: str, exclude_order_id: str | None = None) -> dict[str, Any]:
+    async def safe_check(self, user_id: str, exclude_order_id: str | None = None, *, reduce_only_exit: bool = False) -> dict[str, Any]:
         try:
-            return await self.check(user_id, exclude_order_id=exclude_order_id)
+            return await self.check(user_id, exclude_order_id=exclude_order_id, reduce_only_exit=reduce_only_exit)
         except LivePreSubmitSafetyError as exc:
             return {"allowed": False, "reason": str(exc)}
 

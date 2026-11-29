@@ -68,6 +68,7 @@ class LiveManualOrderLifecycleServiceV2:
         reference_price: float | None = None,
         limits: Any = None,
         limits_lock: dict[str, Any] | None = None,
+        base_units: float | None = None,
     ) -> dict[str, Any]:
         """Persist the risk decision. A non-dry-run order is also checked against the cumulative live limits,
         which need limits (a LiveLimitsServiceV2) and the member's held live_limits lock; without them it is blocked.
@@ -86,6 +87,7 @@ class LiveManualOrderLifecycleServiceV2:
             user_config=user_config,
             live_order_id=live_order_id,
             enforce_live_limits=not dry_run,
+            base_units=base_units,
         )
         await self.states.transition(
             order_id=live_order_id,
@@ -119,10 +121,11 @@ class LiveManualOrderLifecycleServiceV2:
     async def blocked(self, live_order_id: str, reason: str, metadata: dict[str, Any]) -> dict[str, Any]:
         return await self.states.transition(order_id=live_order_id, next_state=LiveOrderState.FAILED.value, reason=reason, metadata=metadata)
 
-    async def pre_submit_checked(self, *, user_id: str, live_order_id: str, dry_run: bool) -> dict[str, Any]:
+    async def pre_submit_checked(self, *, user_id: str, live_order_id: str, dry_run: bool, reduce_only_exit: bool = False) -> dict[str, Any]:
+        """reduce_only_exit, set only from this order's own live limits decision, waives the daily-loss halt alone."""
         if dry_run:
             return {"allowed": True, "dry_run": True, "checks": []}
-        result = await self.pre_submit.safe_check(user_id, exclude_order_id=live_order_id)
+        result = await self.pre_submit.safe_check(user_id, exclude_order_id=live_order_id, reduce_only_exit=reduce_only_exit)
         if not result.get("allowed"):
             await self.states.transition(
                 order_id=live_order_id,
