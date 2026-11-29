@@ -14,6 +14,7 @@ from test_live_unknown_outcome_v2 import USER as SERVICE_USER
 from test_live_unknown_outcome_v2 import FakeExchange, FakeResponse, build_service, place_buy
 
 from app_state import db as mongo_db
+from services.coinbase_live_execution_adapter_v2 import CoinbaseLiveExecutionError
 from services.live_approval_challenge_service_v2 import LiveApprovalChallengeServiceV2
 from services.live_manual_order_lifecycle_service_v2 import LiveManualOrderLifecycleServiceV2
 from services.live_order_state_service_v2 import LiveOrderStateServiceV2
@@ -467,3 +468,261 @@ async def test_manual_live_order_is_blocked_by_limits(monkeypatch):
     assert limit_check["passed"] is False
     assert result["risk_decision"]["metadata"]["live_limits"]["breached"] == ["daily_notional"]
     assert any(audit["status"] == "live_limit_breached" for audit in fake_db.live_order_audits.docs)
+
+
+# --- Fix round 1: a reduce-only exit is not trapped by the daily loss limit or its halt ---------------------------
+#
+# A reduce-only sell is a SELL no larger than the member's open live position in the symbol minus their other open
+# sells in it. It skips the daily_loss check and the daily-loss halt only; every other limit, halt, the kill switch,
+# the live gate and the approval challenge still apply.
+
+EXIT_PRICE = 50.0  # the bid: 0.01 BTC bought for 1 USD is now worth 0.50, a 0.50 USD loss over the 0.05 cap
+POSITION_UNITS = 0.01
+
+
+class SpyAdapter:
+    adapter_name = "coinbase_exchange_v2"
+
+    def __init__(self):
+        self.calls = []
+
+    async def place_market_buy(self, symbol, notional_usd, client_order_id=None, dry_run=False):
+        self.calls.append(("BUY", symbol, notional_usd))
+        return {"success": True, "status": "submitted", "symbol": symbol, "side": "BUY", "client_order_id": client_order_id}
+
+    async def place_market_sell(self, symbol, base_units, client_order_id=None, dry_run=False):
+        self.calls.append(("SELL", symbol, base_units))
+        return {"success": True, "status": "submitted", "symbol": symbol, "side": "SELL", "client_order_id": client_order_id}
+
+
+def losing_position_db(monkeypatch, user_id: str = USER) -> FakeDB:
+    monkeypatch.setenv("TRADING_MODE", "live-trading")
+    monkeypatch.setenv("LIVE_MAX_DAILY_LOSS_USD", "0.05")
+    db = FakeDB()
+    db.bot_configs.docs.append({"user_id": user_id, "live_trading_enabled": True})
+    db.live_readonly_reports.docs.append({"user_id": user_id, "checked_at": datetime.now(UTC).isoformat(), "status": "ok"})
+    seed_position(db, 1.0, 100.0, user_id=user_id, created_at=YESTERDAY)
+    return db
+
+
+def spy_service(db, adapter=None, bid: float = EXIT_PRICE):
+    gate = LiveTradingGateV2(LiveTradingGateConfig(live_trading_enabled=True, execution_adapter="coinbase_exchange_v2", signed_approval_required=True))
+    return LiveTradingServiceV2(db, adapter=adapter or SpyAdapter(), gate=gate, bid_for=bids({"BTC-USD": bid}))
+
+
+async def daily_loss_halt(db, user_id: str = USER, created_by: str = "live_limits"):
+    from services.live_limits_v2 import DAILY_LOSS_HALT_REASON, next_day_start
+
+    return await LivePreSubmitSafetyServiceV2(db).create_halt(
+        user_id=user_id, scope="user", reason=DAILY_LOSS_HALT_REASON, created_by=created_by, expires_at=next_day_start(datetime.now(UTC)).isoformat()
+    )
+
+
+async def place_sell(db, service, units: float, user_id: str = USER):
+    challenge = await LiveApprovalChallengeServiceV2(db).create_challenge(user_id=user_id, side="SELL", symbol="BTC-USD", base_units=units, reference_price=EXIT_PRICE)
+    try:
+        return await service.place_market_sell(user_id, "BTC-USD", units, EXIT_PRICE, approval_token=challenge["approval_token"], dry_run=False)
+    except Exception as exc:  # noqa: BLE001 - keep going so the assertions show where the order ended
+        return {"raised": exc}
+
+
+async def seed_open_sell(db, units: float, state_path=("gate_checked", "risk_checked", "approved", "submitted")) -> dict:
+    states = LiveOrderStateServiceV2(db)
+    order = await states.create_order(
+        user_id=USER, symbol="BTC-USD", side="SELL", notional_usd=round(units * EXIT_PRICE, 8), base_units=units, client_order_id=f"sell-{len(db.live_order_transitions.docs)}"
+    )
+    for state in state_path:
+        await states.transition(order_id=order["order_id"], next_state=state, reason="seeded")
+    return order
+
+
+@pytest.mark.asyncio
+async def test_reduce_only_sell_passes_daily_loss_breach(monkeypatch):
+    from services.live_limits_v2 import LiveLimitsServiceV2
+
+    db = losing_position_db(monkeypatch)
+    limits = LiveLimitsServiceV2(db, bids({"BTC-USD": EXIT_PRICE}))
+
+    buy = await limits.check(USER, "BTC-USD", "BUY", 0.5, NOW)
+    assert buy.breached == ["daily_loss"]
+    db.live_halts.docs.clear()
+
+    exit_all = await limits.check(USER, "BTC-USD", "SELL", POSITION_UNITS * EXIT_PRICE, NOW, base_units=POSITION_UNITS)
+
+    assert exit_all.allowed, exit_all
+    assert exit_all.breached == []
+    assert exit_all.reduce_only_exit is True
+    assert exit_all.usage.daily_loss_usd == pytest.approx(0.5)
+    assert exit_all.to_dict()["reduce_only_exit"] is True
+    assert user_halts(db) == []  # the exit itself does not halt the member
+    assert any(audit.get("reduce_only_exit") is True and audit.get("user_id") == USER for audit in db.live_order_audits.docs)
+
+    # The other limits still apply to a reduce-only sell.
+    monkeypatch.setenv("LIVE_MAX_DAILY_NOTIONAL_USD", "1")
+    seed_entry(db, "SELL_FILL", amount_usd=0.9, created_at=TODAY)
+    over_notional = await limits.check(USER, "BTC-USD", "SELL", 0.25, NOW, base_units=0.005)
+    assert over_notional.allowed is False
+    assert over_notional.breached == ["daily_notional"]
+
+
+@pytest.mark.asyncio
+async def test_reduce_only_sell_passes_daily_loss_halt(monkeypatch):
+    db = losing_position_db(monkeypatch)
+    await daily_loss_halt(db)
+    adapter = SpyAdapter()
+    service = spy_service(db, adapter)
+
+    result = await place_sell(db, service, POSITION_UNITS)
+
+    assert result.get("status") == "submitted", result
+    assert adapter.calls == [("SELL", "BTC-USD", POSITION_UNITS)]
+    assert result["risk_decision"]["metadata"]["live_limits"]["reduce_only_exit"] is True
+    # The halt stays in force for everything else.
+    assert len(user_halts(db)) == 1
+    safety = LivePreSubmitSafetyServiceV2(db)
+    assert (await safety.safe_check(USER))["allowed"] is False
+    assert (await safety.safe_check(USER, reduce_only_exit=True))["allowed"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "halt",
+    [
+        {"scope": "global", "user_id": None, "reason": "operator emergency halt", "created_by": "admin"},
+        {"scope": "user", "user_id": USER, "reason": "live ledger error live_order_x", "created_by": "live_trading_service"},
+        # Only the limit's own halt is exempt: the same words written by an admin still block.
+        {"scope": "user", "user_id": USER, "reason": "live daily loss limit reached", "created_by": "admin"},
+    ],
+    ids=["global_admin_halt", "ledger_booking_halt", "admin_halt_with_the_daily_loss_reason"],
+)
+async def test_reduce_only_sell_still_blocked_by_other_halts(monkeypatch, halt):
+    db = losing_position_db(monkeypatch)
+    await daily_loss_halt(db)
+    await LivePreSubmitSafetyServiceV2(db).create_halt(**halt)
+    adapter = SpyAdapter()
+    service = spy_service(db, adapter)
+
+    result = await place_sell(db, service, POSITION_UNITS)
+
+    assert result.get("status") == "pre_submit_blocked", result
+    assert adapter.calls == []
+    assert (await LivePreSubmitSafetyServiceV2(db).safe_check(USER, reduce_only_exit=True))["allowed"] is False
+
+
+@pytest.mark.asyncio
+async def test_reduce_only_sell_still_blocked_by_the_kill_switch(monkeypatch):
+    exchange = FakeExchange(post_outcome=FakeResponse(200, FILLED_BUY))
+    fake_db, service = build_service(monkeypatch, exchange)
+    monkeypatch.setenv("COINBASE_LIVE_ORDER_KILL_SWITCH", "true")
+    monkeypatch.setenv("LIVE_MAX_DAILY_LOSS_USD", "0.05")
+    seed_position(fake_db, 1.0, 100.0, user_id=SERVICE_USER, created_at=YESTERDAY)
+    await daily_loss_halt(fake_db, user_id=SERVICE_USER)
+    service.limits.bid_for = bids({"BTC-USD": EXIT_PRICE})
+
+    result = await place_sell(fake_db, service, POSITION_UNITS, user_id=SERVICE_USER)
+
+    assert exchange.posts == [], result
+    assert isinstance(result.get("raised"), CoinbaseLiveExecutionError), result
+    assert "COINBASE_LIVE_ORDER_KILL_SWITCH" in str(result["raised"])
+
+
+@pytest.mark.asyncio
+async def test_sell_larger_than_position_still_blocked_by_daily_loss(monkeypatch):
+    from services.live_limits_v2 import LiveLimitsServiceV2
+
+    db = losing_position_db(monkeypatch)
+    limits = LiveLimitsServiceV2(db, bids({"BTC-USD": EXIT_PRICE}))
+
+    too_big = await limits.check(USER, "BTC-USD", "SELL", 0.02 * EXIT_PRICE, NOW, base_units=0.02)
+
+    assert too_big.allowed is False
+    assert too_big.breached == ["daily_loss"]
+    assert too_big.reduce_only_exit is False
+    assert len(user_halts(db)) == 1
+
+    adapter = SpyAdapter()
+    result = await place_sell(db, spy_service(db, adapter), 0.02)
+    assert result.get("status") in {"blocked", "pre_submit_blocked"}, result
+    assert adapter.calls == []
+
+
+@pytest.mark.asyncio
+async def test_buy_still_blocked_during_daily_loss_halt(monkeypatch):
+    db = losing_position_db(monkeypatch)
+    await daily_loss_halt(db)
+    adapter = SpyAdapter()
+    # The price has recovered, so the loss is back under the cap: only the halt can stop the buy now.
+    service = spy_service(db, adapter, bid=100.0)
+    challenge = await LiveApprovalChallengeServiceV2(db).create_challenge(user_id=USER, side="BUY", symbol="BTC-USD", notional_usd=1.0)
+
+    result = await service.place_market_buy(USER, "BTC-USD", 1.0, approval_token=challenge["approval_token"], dry_run=False)
+
+    assert result.get("status") == "pre_submit_blocked", result
+    assert adapter.calls == []
+    assert result["risk_decision"]["metadata"]["live_limits"]["reduce_only_exit"] is False
+
+
+@pytest.mark.asyncio
+async def test_reduce_only_counts_other_open_sells(monkeypatch):
+    from services.live_limits_v2 import LiveLimitsServiceV2
+
+    monkeypatch.setenv("LIVE_MAX_OPEN_ORDERS", "5")
+    db = losing_position_db(monkeypatch)
+    await seed_open_sell(db, 0.006)
+    await seed_open_sell(db, 0.004, state_path=("failed",))  # a final sell no longer reserves units
+    limits = LiveLimitsServiceV2(db, bids({"BTC-USD": EXIT_PRICE}))
+
+    over = await limits.check(USER, "BTC-USD", "SELL", 0.25, NOW, base_units=0.005)
+    assert over.reduce_only_exit is False
+    assert over.breached == ["daily_loss"]
+
+    within = await limits.check(USER, "BTC-USD", "SELL", 0.2, NOW, base_units=0.004)
+    assert within.reduce_only_exit is True
+    assert within.allowed, within
+
+
+@pytest.mark.asyncio
+async def test_reduce_only_fails_closed_when_position_unavailable(monkeypatch):
+    from services.ledger_service_v2 import LedgerServiceV2
+    from services.live_limits_v2 import LiveLimitsServiceV2
+
+    db = losing_position_db(monkeypatch)
+    limits = LiveLimitsServiceV2(db, bids({"BTC-USD": EXIT_PRICE}))
+
+    # An open sell of unknown size: the units still free to sell cannot be computed.
+    await seed_open_sell(db, 0.001)
+    db.live_order_transitions.docs[-1]["base_units"] = None
+    monkeypatch.setenv("LIVE_MAX_OPEN_ORDERS", "5")
+    unknown_size = await limits.check(USER, "BTC-USD", "SELL", 0.05, NOW, base_units=0.001)
+    assert unknown_size.reduce_only_exit is False
+    assert unknown_size.breached == ["daily_loss"]
+
+    async def ledger_down(self, *args, **kwargs):
+        raise ConnectionError("ledger unavailable")
+
+    monkeypatch.setattr(LedgerServiceV2, "book_entries", ledger_down)
+    assert await limits.reduce_only_exit(USER, "BTC-USD", "SELL", 0.001) is False
+    down = await limits.check(USER, "BTC-USD", "SELL", 0.05, NOW, base_units=0.001)
+    assert down.allowed is False
+    assert down.reduce_only_exit is False
+
+
+@pytest.mark.asyncio
+async def test_live_order_route_lets_only_a_reduce_only_sell_past_the_daily_loss_halt(monkeypatch):
+    import services.scope_enforcement_middleware_v2 as middleware_module
+
+    db = losing_position_db(monkeypatch)
+    await daily_loss_halt(db)
+    monkeypatch.setattr(middleware_module, "db", db)
+    middleware = middleware_module.ScopeEnforcementMiddlewareV2(app=None)
+    user = {"id": USER}
+    sell_path = "/api/live-trading/market-sell"
+
+    def sell(units):
+        return {"symbol": "BTC-USD", "base_units": units, "reference_price": EXIT_PRICE, "dry_run": False}
+
+    assert await middleware.verify_live_pre_submit_safety(user, sell_path, sell(POSITION_UNITS)) is None
+    assert (await middleware.verify_live_pre_submit_safety(user, sell_path, sell(0.02))).status_code == 409
+    buy = {"symbol": "BTC-USD", "notional_usd": 1.0, "base_units": 0.001, "dry_run": False}
+    assert (await middleware.verify_live_pre_submit_safety(user, "/api/live-trading/market-buy", buy)).status_code == 409
+    assert (await middleware.verify_live_pre_submit_safety(user)).status_code == 409
