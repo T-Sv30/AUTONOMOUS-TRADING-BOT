@@ -244,3 +244,41 @@ async def test_member_cannot_call_admin_routes():
                 assert response.status_code == 403, f"{method} {path}: {response.status_code} {response.text}"
         finally:
             await cleanup(member)
+
+
+@pytest.mark.asyncio
+async def test_suspended_status_alone_gives_403_with_an_unbumped_token():
+    """Seed status directly: token_version is unchanged, so only the status checks can produce the 403."""
+    async with client_from() as client:
+        member, headers = await make_member(client)
+        try:
+            await db.users.update_one({"id": member["id"]}, {"$set": {"status": "suspended"}})
+            stored = await db.users.find_one({"id": member["id"]})
+            assert stored.get("token_version", 0) == 0
+            # Depends only on get_current_user.
+            plain = await client.get("/api/bot-config", headers=headers)
+            assert plain.status_code == 403, plain.text
+            assert plain.json()["error"]["message"] == "Account suspended"
+            # Guarded by the scope middleware.
+            scoped = await client.get("/api/ops/readiness", headers=headers)
+            assert scoped.status_code == 403, scoped.text
+            assert scoped.json()["error"]["message"] == "Account suspended"
+        finally:
+            await cleanup(member)
+
+
+@pytest.mark.asyncio
+async def test_reinstate_leaves_the_user_halt_in_place():
+    async with client_from() as client:
+        admin, admin_headers = await make_admin(client)
+        member, _ = await make_member(client)
+        try:
+            assert (await suspend_via_api(client, admin_headers, member["id"])).status_code == 200
+            response = await client.post(f"/api/admin/members/{member['id']}/reinstate", headers=admin_headers)
+            assert response.status_code == 200, response.text
+            assert (await db.users.find_one({"id": member["id"]}))["status"] == "active"
+            halt = await db.live_halts.find_one({"scope": "user", "user_id": member["id"], "active": True})
+            assert halt is not None
+            assert (await LivePreSubmitSafetyServiceV2(db).safe_check(member["id"]))["allowed"] is False
+        finally:
+            await cleanup(admin, member)
