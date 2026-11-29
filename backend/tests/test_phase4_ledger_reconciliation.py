@@ -3,80 +3,17 @@ import os
 os.environ.setdefault("DEBUG", "True")
 os.environ.setdefault("JWT_SECRET", "test-secret-for-route-model-import")
 
+import re
+from pathlib import Path
+
 import pytest
+from fakes import FakeCollection, FakeDB
 
 from api_routes_v2 import BotConfigUpdate
 from services.ledger_service_v2 import LedgerServiceV2
 from services.portfolio_service_v2 import PortfolioServiceV2
 
-
-class FakeCursor:
-    def __init__(self, docs):
-        self.docs = docs
-
-    def sort(self, key, direction=1):
-        reverse = direction == -1
-        self.docs = sorted(self.docs, key=lambda doc: doc.get(key, ""), reverse=reverse)
-        return self
-
-    def limit(self, limit):
-        self.docs = self.docs[:limit]
-        return self
-
-    async def to_list(self, limit):
-        return self.docs[:limit]
-
-
-class FakeCollection:
-    def __init__(self):
-        self.docs = []
-
-    async def find_one(self, query, projection=None, sort=None):
-        matches = [doc for doc in self.docs if all(doc.get(k) == v for k, v in query.items())]
-        if sort and matches:
-            key, direction = sort[0]
-            matches = sorted(matches, key=lambda doc: doc.get(key, ""), reverse=direction == -1)
-        return dict(matches[0]) if matches else None
-
-    async def insert_one(self, doc):
-        self.docs.append(dict(doc))
-
-    async def update_one(self, query, update, upsert=False):
-        doc = None
-        for existing in self.docs:
-            if all(existing.get(k) == v for k, v in query.items()):
-                doc = existing
-                break
-        if doc is None:
-            if not upsert:
-                return
-            doc = dict(query)
-            self.docs.append(doc)
-        for key, value in update.get("$set", {}).items():
-            doc[key] = value
-        for key, value in update.get("$inc", {}).items():
-            doc[key] = doc.get(key, 0) + value
-
-    async def delete_one(self, query):
-        self.docs = [doc for doc in self.docs if not all(doc.get(k) == v for k, v in query.items())]
-
-    def find(self, query, projection=None):
-        matches = [dict(doc) for doc in self.docs if all(doc.get(k) == v for k, v in query.items())]
-        return FakeCursor(matches)
-
-    async def count_documents(self, query):
-        return len([doc for doc in self.docs if all(doc.get(k) == v for k, v in query.items())])
-
-
-class FakeDB:
-    def __init__(self):
-        self.ledger_entries = FakeCollection()
-        self.reconciliation_reports = FakeCollection()
-        self.portfolio_state = FakeCollection()
-        self.positions_v2 = FakeCollection()
-        self.trades_v2 = FakeCollection()
-        self.risk_metrics = FakeCollection()
-        self.bot_configs = FakeCollection()
+BACKEND = Path(__file__).resolve().parents[1]
 
 
 @pytest.mark.asyncio
@@ -222,3 +159,65 @@ def test_bot_config_update_payload_does_not_require_client_user_id():
     config = BotConfigUpdate(user_id="someone-else", is_active=True, symbols=["BTC-USD"])
 
     assert config.model_dump(exclude_unset=True) == {"symbols": ["BTC-USD"]}
+
+
+class BookCheckingCollection(FakeCollection):
+    """ledger_entries stand-in that fails any read whose filter does not name a book."""
+
+    def __init__(self):
+        super().__init__()
+        self.reads: list[dict] = []
+
+    def _check(self, query):
+        assert "book" in (query or {}), f"ledger_entries read without a book filter: {query}"
+        self.reads.append(query)
+
+    def find(self, query=None, projection=None):
+        self._check(query)
+        return super().find(query, projection)
+
+    async def find_one(self, query=None, projection=None, sort=None):
+        self._check(query)
+        return await super().find_one(query, projection, sort)
+
+    async def count_documents(self, query=None):
+        self._check(query)
+        return await super().count_documents(query)
+
+    def aggregate(self, pipeline):
+        match = next((stage["$match"] for stage in pipeline if "$match" in stage), None)
+        self._check(match)
+        raise NotImplementedError("aggregate is not used by the ledger readers")
+
+
+@pytest.mark.asyncio
+async def test_every_ledger_query_names_a_book():
+    db = FakeDB()
+    db.ledger_entries = BookCheckingCollection()
+    portfolio = PortfolioServiceV2(db)
+    ledger = LedgerServiceV2(db)
+
+    await portfolio.ensure_account_state("user-1", starting_cash=1000.0)
+    await portfolio.record_buy_fill("user-1", "BTC-USD", 100.0, 1.0, 100.0, 0.1, order={"order_id": "b1"})
+
+    await ledger.rebuild_from_ledger("user-1", starting_cash=1000.0)
+    await ledger.reconcile("user-1", starting_cash=1000.0)
+    await ledger.list_entries("user-1")
+    await portfolio.rebuild_from_ledger("user-1", starting_cash=1000.0)
+    await portfolio.reconcile_with_ledger("user-1", starting_cash=1000.0)
+    await portfolio.get_dashboard_stats("user-1")
+
+    assert db.ledger_entries.reads, "the readers above must query ledger_entries"
+
+
+def test_only_the_ledger_service_reads_ledger_entries():
+    # Every reader lives in LedgerServiceV2, so test_every_ledger_query_names_a_book covers them all.
+    # A new direct reader elsewhere must be added there (or route through the ledger service).
+    allowed = {"services/ledger_service_v2.py", "services/mongo_indexes_v2.py"}
+    pattern = re.compile(r"\.ledger_entries\b|\[[\"']ledger_entries[\"']\]")
+    touching = {
+        path.relative_to(BACKEND).as_posix()
+        for path in BACKEND.rglob("*.py")
+        if "tests" not in path.relative_to(BACKEND).parts and pattern.search(path.read_text(encoding="utf-8"))
+    }
+    assert touching <= allowed, touching - allowed
