@@ -199,3 +199,12 @@ async def test_duplicate_id_insert_raises_and_add_to_set_is_idempotent():
     await db.users.update_one({"id": "u1"}, {"$addToSet": {"roles": "admin"}})
     await db.users.update_one({"id": "u1"}, {"$addToSet": {"roles": "admin"}})
     assert (await db.users.find_one({"id": "u1"}))["roles"] == ["admin"]
+
+
+@pytest.mark.asyncio
+async def test_equality_against_an_array_field_matches_any_element():
+    db = FakeDB()
+    await db.users.insert_one({"id": "a", "roles": ["member", "admin"]})
+    await db.users.insert_one({"id": "b", "roles": ["member"]})
+    assert [d["id"] for d in await db.users.find({"roles": "admin"}).to_list(10)] == ["a"]
+    assert await db.users.count_documents({"roles": ["member"]}) == 1

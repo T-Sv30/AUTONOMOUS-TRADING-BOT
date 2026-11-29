@@ -66,8 +66,14 @@ def matches(doc: dict[str, Any], query: dict[str, Any] | None) -> bool:
                         return False
                 elif not _compare(op, value, operand):
                     return False
-        elif get_path(doc, key) != cond:
-            return False
+        else:
+            value = get_path(doc, key)
+            # Mongo: equality against an array field matches when any element equals the operand.
+            if isinstance(value, list) and not isinstance(cond, list):
+                if cond not in value:
+                    return False
+            elif value != cond:
+                return False
     return True
 
 
