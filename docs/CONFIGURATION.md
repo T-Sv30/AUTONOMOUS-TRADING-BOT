@@ -100,7 +100,7 @@ Member exchange API keys are stored envelope-encrypted (a per-record Fernet key 
 | Variable | Set on | Purpose |
 | --- | --- | --- |
 | `CREDENTIALS_PUBLIC_KEY_B64` | API and worker | Base64 of the PEM public key. Lets a process seal a key but never open one. |
-| `CREDENTIALS_PRIVATE_KEY_B64` | Worker only | Base64 of the PEM private key. Settings validation fails when `RUNTIME_ROLE=api`, `DEBUG=False` and this is set. |
+| `CREDENTIALS_PRIVATE_KEY_B64` | Worker only | Base64 of the PEM private key. For the worker (or the combined `all` process) only. Settings validation fails when `DEBUG=False`, this is set and `RUNTIME_ROLE` is anything other than `worker` or `all`. |
 
 Both default to empty. Keep the private key in a secret manager and never log it.
 

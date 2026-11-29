@@ -103,10 +103,16 @@ def test_from_settings(keypair):
         sealer_from_settings(bad)
 
 
-def test_api_process_with_private_key_fails_settings():
+@pytest.mark.parametrize("role", ["api", "indexes"])
+def test_non_worker_role_with_private_key_fails_settings(role):
     with pytest.raises(ValidationError) as exc:
-        SettingsV2(debug=False, runtime_role="api", jwt_secret="x" * 40, credentials_private_key_b64="abc")
+        SettingsV2(debug=False, runtime_role=role, jwt_secret="x" * 40, credentials_private_key_b64="abc")
     assert "CREDENTIALS_PRIVATE_KEY_B64" in str(exc.value)
+
+
+def test_debug_api_may_hold_private_key():
+    s = SettingsV2(debug=True, runtime_role="api", jwt_secret="debug", credentials_private_key_b64="abc")
+    assert s.credentials_private_key_b64 == "abc"
 
 
 @pytest.mark.parametrize("role", ["worker", "all"])

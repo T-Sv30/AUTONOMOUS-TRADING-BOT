@@ -188,8 +188,15 @@ class SettingsV2(BaseModel):
 
     @model_validator(mode="after")
     def validate_credential_key_placement(self) -> "SettingsV2":
-        if self.runtime_role == RuntimeRole.API and not self.debug and self.credentials_private_key_b64:
-            raise ValueError("CREDENTIALS_PRIVATE_KEY_B64 must not be set on the API process; only the worker may hold it")
+        if (
+            not self.debug
+            and self.credentials_private_key_b64
+            and self.runtime_role not in (RuntimeRole.WORKER, RuntimeRole.ALL)
+        ):
+            raise ValueError(
+                "CREDENTIALS_PRIVATE_KEY_B64 may only be set on the worker (or combined 'all') process; "
+                f"runtime role is {self.runtime_role.value}"
+            )
         return self
 
     @staticmethod
