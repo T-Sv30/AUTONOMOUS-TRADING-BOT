@@ -579,9 +579,11 @@ async def test_reduce_only_sell_passes_daily_loss_halt(monkeypatch):
     assert result["risk_decision"]["metadata"]["live_limits"]["reduce_only_exit"] is True
     # The halt stays in force for everything else.
     assert len(user_halts(db)) == 1
+    # The submitted sell is now unresolved, so leave it out to see the halt alone.
     safety = LivePreSubmitSafetyServiceV2(db)
-    assert (await safety.safe_check(USER))["allowed"] is False
-    assert (await safety.safe_check(USER, reduce_only_exit=True))["allowed"] is True
+    submitted = result["live_order_id"]
+    assert (await safety.safe_check(USER, exclude_order_id=submitted))["allowed"] is False
+    assert (await safety.safe_check(USER, exclude_order_id=submitted, reduce_only_exit=True))["allowed"] is True
 
 
 @pytest.mark.asyncio
