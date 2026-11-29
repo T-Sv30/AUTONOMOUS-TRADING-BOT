@@ -93,12 +93,13 @@ async def test_suspended_member_gets_403_on_next_call():
         admin, admin_headers = await make_admin(client)
         member, member_headers = await make_member(client)
         try:
-            assert (await client.get("/api/live-approvals", headers=member_headers)).status_code == 200
+            assert (await client.get("/api/bot-config", headers=member_headers)).status_code == 200
             response = await suspend_via_api(client, admin_headers, member["id"])
             assert response.status_code == 200, response.text
             after = await client.get("/api/live-approvals", headers=member_headers)
             assert after.status_code == 403, after.text
             assert after.json()["error"]["message"] == "Account suspended"
+            assert (await client.get("/api/bot-config", headers=member_headers)).status_code == 403
             # The scope middleware guards live routes; it must answer the same way.
             live = await client.get("/api/live-readonly/status", headers=member_headers)
             assert live.status_code == 403
@@ -174,7 +175,9 @@ async def test_trader_role_grant_unlocks_live_execute_scope():
             assert grant.status_code == 200, grant.text
             assert "trader" in grant.json()["user"]["roles"]
             after = await client.post("/api/live-approvals/challenge", json=body, headers=member_headers)
-            assert after.status_code != 403, after.text
+            # The scope now passes; the member is still stopped by the admin-only rule (M2 task 8).
+            assert after.status_code == 403, after.text
+            assert "Missing required scope" not in after.json()["error"]["message"]
         finally:
             await db.live_approval_challenges.delete_many({"user_id": member["id"]})
             await cleanup(admin, member)

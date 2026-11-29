@@ -18,3 +18,10 @@ async def signup_member(client: httpx.AsyncClient, email: str, password: str) ->
         # The code is single use; the document only needs to live as long as the signup.
         await db.invites.delete_many({"id": invite["id"]})
     return response.json()
+
+
+async def signup_admin(client: httpx.AsyncClient, email: str, password: str) -> dict:
+    """Sign up like signup_member, then give the user the admin role. The token stays valid: roles are read per request."""
+    body = await signup_member(client, email, password)
+    await db.users.update_one({"id": body["user"]["id"]}, {"$addToSet": {"roles": "admin"}})
+    return body

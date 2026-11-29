@@ -13,15 +13,16 @@ os.environ.setdefault("RUN_MONGO_INDEX_BOOTSTRAP", "false")
 
 import httpx
 import pytest
-from auth_helpers import signup_member
+from auth_helpers import signup_admin, signup_member
 
 from app_factory import create_app
 from app_state import db
 from services.authorization_v2 import Scope
 
 
-async def signup_user(client: httpx.AsyncClient, email: str):
-    body = await signup_member(client, email, "ScopeTestPassword123!")
+async def signup_user(client: httpx.AsyncClient, email: str, admin: bool = False):
+    signup = signup_admin if admin else signup_member
+    body = await signup(client, email, "ScopeTestPassword123!")
     return body["user"]["id"], {"Authorization": f"Bearer {body['access_token']}"}
 
 
@@ -55,7 +56,7 @@ async def test_default_user_can_view_live_gate_with_preview_scope():
     try:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-            user_id, headers = await signup_user(client, email)
+            user_id, headers = await signup_user(client, email, admin=True)
             response = await client.get("/api/live-trading/gate", headers=headers)
 
         assert response.status_code == 200, response.text
@@ -95,7 +96,7 @@ async def test_explicit_live_execute_scope_reaches_live_gate_for_non_dry_run_ord
     try:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-            user_id, headers = await signup_user(client, email)
+            user_id, headers = await signup_user(client, email, admin=True)
             await db.users.update_one({"id": user_id}, {"$set": {"scopes": [Scope.TRADING_LIVE_EXECUTE.value]}})
             await seed_fresh_reconciliation(user_id)
             response = await client.post(
@@ -166,7 +167,7 @@ async def test_live_order_rejects_non_boolean_dry_run(path, order, value):
     try:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-            user_id, headers = await signup_user(client, email)
+            user_id, headers = await signup_user(client, email, admin=True)
             await db.users.update_one({"id": user_id}, {"$set": {"scopes": [Scope.TRADING_LIVE_EXECUTE.value]}})
             await seed_fresh_reconciliation(user_id)
             response = await client.post(path, headers=headers, json={**order, "dry_run": value})
@@ -206,7 +207,7 @@ async def test_live_order_without_dry_run_key_is_a_dry_run_preview():
     try:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-            user_id, headers = await signup_user(client, email)
+            user_id, headers = await signup_user(client, email, admin=True)
             response = await client.post("/api/live-trading/market-buy", headers=headers, json={"symbol": "BTC-USD", "notional_usd": 5.0})
 
         assert response.status_code == 200, response.text

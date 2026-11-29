@@ -16,19 +16,19 @@ from contextlib import asynccontextmanager
 
 import httpx
 import pytest
-from auth_helpers import signup_member
+from auth_helpers import signup_admin, signup_member
 
 from app_factory import create_app
 from app_state import db
 
 
 @asynccontextmanager
-async def signed_up_client():
+async def signed_up_client(admin: bool = False):
     email = f"bot-config-{uuid.uuid4().hex}@example.com"
     user_id = None
     try:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://testserver") as client:
-            body = await signup_member(client, email, "BotConfigPassword123!")
+            body = await (signup_admin if admin else signup_member)(client, email, "BotConfigPassword123!")
             user_id = body["user"]["id"]
             yield client, user_id, {"Authorization": f"Bearer {body['access_token']}"}
     finally:
@@ -105,7 +105,8 @@ async def test_in_range_values_are_stored():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["/api/alerts", "/api/ledger/entries", "/api/live-trading/audits", "/api/ops/workers"])
 async def test_list_limits_are_capped(path):
-    async with signed_up_client() as (client, _user_id, headers):
+    # /api/live-trading/audits is admin-only (M2 task 8), so this test signs up an admin.
+    async with signed_up_client(admin=True) as (client, _user_id, headers):
         too_big = await client.get(f"{path}?limit=100000", headers=headers)
         zero = await client.get(f"{path}?limit=0", headers=headers)
         ok = await client.get(f"{path}?limit=500", headers=headers)
