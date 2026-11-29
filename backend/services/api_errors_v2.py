@@ -66,8 +66,15 @@ async def http_exception_handler(request: Request, exc: HTTPException) -> JSONRe
 
 
 def json_safe_validation_errors(errors) -> list[dict[str, Any]]:
+    # Drop "input" (the submitted value, possibly a whole body holding a secret) and "url".
     # A field_validator's ValueError lands in ctx["error"] as the exception object, which JSON cannot encode.
-    return [{**error, "ctx": {key: str(value) for key, value in error["ctx"].items()}} if "ctx" in error else dict(error) for error in errors]
+    safe = []
+    for error in errors:
+        item = {key: value for key, value in error.items() if key not in {"input", "url"}}
+        if "ctx" in item:
+            item["ctx"] = {key: str(value) for key, value in item["ctx"].items()}
+        safe.append(item)
+    return safe
 
 
 async def validation_exception_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
