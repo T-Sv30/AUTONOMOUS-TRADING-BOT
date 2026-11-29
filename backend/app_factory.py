@@ -4,6 +4,8 @@ from fastapi.responses import JSONResponse
 from starlette.middleware.cors import CORSMiddleware
 
 import app_state
+from api_admin_routes_v2 import router as admin_router
+from api_exchange_key_routes_v2 import router as exchange_key_router
 from api_routes import api_router
 from app_state import lifespan
 from runtime_config import CORS_ORIGINS
@@ -69,6 +71,8 @@ def create_app() -> FastAPI:
     app.add_exception_handler(Exception, unhandled_exception_handler)
 
     app.include_router(api_router)
+    app.include_router(admin_router)
+    app.include_router(exchange_key_router)
     app.add_middleware(SecurityHeadersMiddlewareV2)
     app.add_middleware(ScopeEnforcementMiddlewareV2)
     app.add_middleware(RequestContextMiddlewareV2)
@@ -76,7 +80,7 @@ def create_app() -> FastAPI:
         CORSMiddleware,
         allow_credentials=True,
         allow_origins=CORS_ORIGINS,
-        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
         expose_headers=["X-Request-ID"],
     )

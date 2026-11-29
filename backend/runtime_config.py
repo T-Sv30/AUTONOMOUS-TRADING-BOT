@@ -56,5 +56,6 @@ API_EMBED_BOT_MANAGER = SETTINGS.api_embed_bot_manager
 OPS_ADMIN_ENABLED = SETTINGS.ops_admin_enabled
 OPS_ADMIN_EMAILS = SETTINGS.ops_admin_emails
 JWT_SECRET = SETTINGS.jwt_secret
-JWT_EXPIRE_HOURS = SETTINGS.jwt_expire_hours
+ACCESS_TOKEN_MINUTES = SETTINGS.access_token_minutes
+REFRESH_TOKEN_DAYS = SETTINGS.refresh_token_days
 CORS_ORIGINS = SETTINGS.cors_origins

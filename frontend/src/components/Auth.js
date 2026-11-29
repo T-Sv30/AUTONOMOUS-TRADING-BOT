@@ -1,16 +1,18 @@
 import React, { useState } from 'react';
-import axios from 'axios';
-import { API } from '../App';
+import { login, signup, normalizeApiError } from '../lib/apiClient';
+import { setSession } from '../lib/session';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { Card } from './ui/card';
 import { toast } from 'sonner';
 import { TrendingUp, Shield, Zap, Brain } from 'lucide-react';
 
-const Auth = ({ onLogin }) => {
+const Auth = () => {
   const [isLogin, setIsLogin] = useState(true);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [inviteCode, setInviteCode] = useState('');
+  const [acceptTerms, setAcceptTerms] = useState(false);
   const [loading, setLoading] = useState(false);
 
   const handleSubmit = async (e) => {
@@ -18,14 +20,13 @@ const Auth = ({ onLogin }) => {
     setLoading(true);
 
     try {
-      const endpoint = isLogin ? `${API}/auth/login` : `${API}/auth/signup`;
-      const response = await axios.post(endpoint, { email, password });
-      
-      const { access_token, user } = response.data;
-      onLogin(access_token, user);
+      const data = isLogin
+        ? await login(email, password)
+        : await signup({ email, password, inviteCode, acceptTerms });
+      setSession({ access_token: data.access_token, user: data.user });
       toast.success(`Welcome ${isLogin ? 'back' : 'aboard'}!`);
     } catch (error) {
-      const message = error.response?.data?.detail || 'Authentication failed';
+      const message = normalizeApiError(error).message || 'Authentication failed';
       toast.error(message);
     } finally {
       setLoading(false);
@@ -108,11 +109,51 @@ const Auth = ({ onLogin }) => {
               />
             </div>
 
+            {!isLogin && (
+              <>
+                <div>
+                  <label className="text-sm font-medium mb-2 block">Invite code</label>
+                  <Input
+                    type="text"
+                    data-testid="invite-code-input"
+                    placeholder="Invite code"
+                    value={inviteCode}
+                    onChange={(e) => setInviteCode(e.target.value)}
+                    className="w-full"
+                  />
+                  <p className="text-xs text-muted-foreground mt-1" data-testid="invite-code-hint">
+                    Leave blank only if you are setting up a new server.
+                  </p>
+                </div>
+                <label className="flex items-start gap-2 text-sm">
+                  <input
+                    type="checkbox"
+                    data-testid="accept-terms-checkbox"
+                    checked={acceptTerms}
+                    onChange={(e) => setAcceptTerms(e.target.checked)}
+                    required
+                    className="mt-1"
+                  />
+                  <span>
+                    I accept the{' '}
+                    <a
+                      href="https://github.com/T-Sv30/AUTONOMOUS-TRADING-BOT/blob/main/docs/MEMBER_TERMS.md"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-primary hover:underline"
+                    >
+                      member terms
+                    </a>
+                  </span>
+                </label>
+              </>
+            )}
+
             <Button
               type="submit"
               data-testid="auth-submit-button"
               className="w-full btn-primary"
-              disabled={loading}
+              disabled={loading || (!isLogin && !acceptTerms)}
             >
               {loading ? 'Processing...' : isLogin ? 'Sign In' : 'Create Account'}
             </Button>

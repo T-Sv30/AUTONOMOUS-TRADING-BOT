@@ -13,6 +13,7 @@ os.environ.setdefault("RUN_MONGO_INDEX_BOOTSTRAP", "false")
 
 import httpx
 import pytest
+from auth_helpers import signup_admin
 from fakes import FakeDB
 
 from app_factory import create_app
@@ -120,9 +121,7 @@ async def test_challenge_stores_a_datetime_expiry_for_the_ttl_index():
 
 
 async def signup_with_execute_scope(client: httpx.AsyncClient, email: str):
-    response = await client.post("/api/auth/signup", json={"email": email, "password": "LiveApprovalTest123!"})
-    assert response.status_code == 200, response.text
-    body = response.json()
+    body = await signup_admin(client, email, "LiveApprovalTest123!")
     user_id = body["user"]["id"]
     await db.users.update_one({"id": user_id}, {"$set": {"scopes": [Scope.TRADING_LIVE_EXECUTE.value]}})
     return user_id, {"Authorization": f"Bearer {body['access_token']}"}

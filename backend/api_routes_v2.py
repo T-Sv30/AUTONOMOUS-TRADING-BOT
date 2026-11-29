@@ -1,14 +1,29 @@
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app_state import db, logger
-from auth_core import TokenResponse, UserCreate, UserLogin, get_current_user, login, logout_all, signup
+from auth_core import (
+    REFRESH_COOKIE,
+    TokenResponse,
+    UserCreate,
+    UserLogin,
+    clear_refresh_cookie,
+    get_current_user,
+    login,
+    logout_all,
+    refresh_session,
+    signup,
+    start_session,
+)
 from services.advanced_risk_manager import AdvancedRiskManager
+from services.api_errors_v2 import error_envelope, request_id_from
 from services.market_data_service import MarketDataService
 from services.paper_execution_adapter_v2 import PaperExecutionAdapterV2
 from services.portfolio_service_v2 import FILLED_STATUSES, PortfolioServiceV2
+from services.refresh_token_service_v2 import RefreshTokenServiceV2
 
 api_router = APIRouter(prefix="/api")
 
@@ -56,13 +71,43 @@ def client_ip(request: Request) -> str:
 
 
 @api_router.post("/auth/signup", response_model=TokenResponse)
-async def signup_route(user_data: UserCreate, request: Request):
-    return await signup(user_data, client_ip(request))
+async def signup_route(user_data: UserCreate, request: Request, response: Response):
+    token_response = await signup(user_data, client_ip(request))
+    await start_session(response, token_response.user["id"])
+    return token_response
 
 
 @api_router.post("/auth/login", response_model=TokenResponse)
-async def login_route(credentials: UserLogin, request: Request):
-    return await login(credentials, client_ip(request))
+async def login_route(credentials: UserLogin, request: Request, response: Response):
+    token_response = await login(credentials, client_ip(request))
+    await start_session(response, token_response.user["id"])
+    return token_response
+
+
+@api_router.post("/auth/refresh", response_model=TokenResponse)
+async def refresh_route(request: Request, response: Response):
+    token_response = await refresh_session(request.cookies.get(REFRESH_COOKIE), response)
+    if token_response is None:
+        request_id = request_id_from(request)
+        failure = JSONResponse(
+            status_code=401,
+            content=error_envelope(code="UNAUTHORIZED", message="Invalid refresh token", request_id=request_id, details={"status_code": 401}),
+            headers={"X-Request-ID": request_id},
+        )
+        clear_refresh_cookie(failure)
+        return failure
+    return token_response
+
+
+@api_router.post("/auth/logout")
+async def logout_route(request: Request, response: Response):
+    token = request.cookies.get(REFRESH_COOKIE)
+    service = RefreshTokenServiceV2(db)
+    family_id = await service.family_of(token) if token else None
+    if family_id:
+        await service.revoke_family(family_id)
+    clear_refresh_cookie(response)
+    return {"status": "ok"}
 
 
 @api_router.post("/auth/logout-all")
@@ -96,14 +141,27 @@ async def get_bot_config(current_user: dict = Depends(get_current_user)):
 
 @api_router.post("/bot-config")
 async def update_bot_config(config_update: BotConfigUpdate, current_user: dict = Depends(get_current_user)):
+    user_id = current_user["id"]
     changes = config_update.model_dump(exclude_unset=True, exclude_none=True, exclude={"capital_floor"})
-    changes["updated_at"] = datetime.now(UTC).isoformat()
+    previous = await db.bot_configs.find_one({"user_id": user_id}, {"_id": 0}) or {}
+    # Only fields whose value differs are recorded; a field never stored before has "from": None.
+    recorded = {field: {"from": previous.get(field), "to": value} for field, value in changes.items() if previous.get(field) != value}
+    now = datetime.now(UTC).isoformat()
     await db.bot_configs.update_one(
-        {"user_id": current_user["id"]},
-        {"$set": changes, "$setOnInsert": {"is_active": False}},
+        {"user_id": user_id},
+        {"$set": {**changes, "updated_at": now}, "$setOnInsert": {"is_active": False}},
         upsert=True,
     )
-    return {"status": "success", "config": await db.bot_configs.find_one({"user_id": current_user["id"]}, {"_id": 0})}
+    if recorded:
+        # Written only after the config update succeeded.
+        await db.risk_settings_history.insert_one({"user_id": user_id, "changed_by": current_user["id"], "changes": recorded, "at": now})
+    return {"status": "success", "config": await db.bot_configs.find_one({"user_id": user_id}, {"_id": 0})}
+
+
+@api_router.get("/bot-config/history")
+async def get_bot_config_history(limit: int = Query(default=100, ge=1, le=500), current_user: dict = Depends(get_current_user)):
+    rows = await db.risk_settings_history.find({"user_id": current_user["id"]}, {"_id": 0}).sort("at", -1).to_list(limit)
+    return {"history": rows}
 
 
 @api_router.get("/market-analysis")

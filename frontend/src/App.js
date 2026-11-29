@@ -5,36 +5,33 @@ import Auth from './components/Auth';
 import Dashboard from './components/Dashboard';
 import PilotReviewPage from './components/PilotReviewPage';
 import { Toaster } from './components/ui/sonner';
-import { apiClient, API_BASE_URL } from './lib/apiClient';
+import { apiClient, API_BASE_URL, logoutRequest } from './lib/apiClient';
+import { clearSession, getAccessToken, getUser, onSessionChange, refreshSession } from './lib/session';
 
 function App() {
-  const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [loading, setLoading] = useState(true);
-  const [user, setUser] = useState(null);
+  const [session, setSessionState] = useState({ user: getUser(), authenticated: Boolean(getAccessToken()) });
 
   useEffect(() => {
-    const token = localStorage.getItem('token');
-    const savedUser = localStorage.getItem('user');
-
-    if (token && savedUser) {
-      setIsAuthenticated(true);
-      setUser(JSON.parse(savedUser));
-    }
-    setLoading(false);
-  }, []);
-
-  const handleLogin = (token, userData) => {
-    localStorage.setItem('token', token);
-    localStorage.setItem('user', JSON.stringify(userData));
-    setIsAuthenticated(true);
-    setUser(userData);
-  };
-
-  const handleLogout = () => {
     localStorage.removeItem('token');
     localStorage.removeItem('user');
-    setIsAuthenticated(false);
-    setUser(null);
+    const unsubscribe = onSessionChange(setSessionState);
+    let active = true;
+    refreshSession().finally(() => {
+      if (active) setLoading(false);
+    });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, []);
+
+  const isAuthenticated = session.authenticated;
+  const user = session.user;
+
+  const handleLogout = async () => {
+    await logoutRequest();
+    clearSession();
   };
 
   if (loading) {
@@ -59,7 +56,7 @@ function App() {
               isAuthenticated ? (
                 <Navigate to="/dashboard" replace />
               ) : (
-                <Auth onLogin={handleLogin} />
+                <Auth />
               )
             }
           />

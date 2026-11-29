@@ -10,6 +10,7 @@ from services.env_numbers_v2 import env_number
 from services.market_data_service import resolve_market_data_source
 
 logger = logging.getLogger(__name__)
+_jwt_expire_hours_warned = False  # the JWT_EXPIRE_HOURS deprecation warning is logged once per process
 
 
 KILL_SWITCH_OFF_VALUES = frozenset({"0", "false", "no", "off"})
@@ -45,7 +46,8 @@ class SettingsV2(BaseModel):
     for diagnostics/readiness output.
     """
 
-    model_config = ConfigDict(extra="ignore", validate_assignment=True)
+    # hide_input_in_errors: a ValidationError (for example the private-key placement check) must not echo secret values.
+    model_config = ConfigDict(extra="ignore", validate_assignment=True, hide_input_in_errors=True)
 
     debug: bool = False
     market_data_source: str = "live"
@@ -54,11 +56,17 @@ class SettingsV2(BaseModel):
     run_mongo_index_bootstrap: bool = False
     api_embed_bot_manager: bool = False
 
-    jwt_secret: str = ""
-    # Access token lifetime. Short by default; revocation is per user through token_version.
-    jwt_expire_hours: int = Field(default=12, ge=1, le=168)
+    # Credential vault: the API process may only seal (public key); only the worker holds the private key.
+    credentials_public_key_b64: str = ""
+    # Secret fields are repr=False so repr(settings), tracebacks and debuggers never show them.
+    credentials_private_key_b64: str = Field(default="", repr=False)
+
+    jwt_secret: str = Field(default="", repr=False)
+    # Access token lifetime is short; the refresh cookie keeps members signed in. Revocation is per user through token_version.
+    access_token_minutes: int = Field(default=15, ge=5, le=60)
+    refresh_token_days: int = Field(default=14, ge=1, le=30)
     cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:3000"])
-    mongo_url: str = "mongodb://localhost:27017"
+    mongo_url: str = Field(default="mongodb://localhost:27017", repr=False)  # may carry a password
     db_name: str = "trading_bot"
 
     ops_admin_enabled: bool = False
@@ -66,15 +74,15 @@ class SettingsV2(BaseModel):
 
     coinbase_exchange_url: str = "https://api.exchange.coinbase.com"
     coinbase_exchange_api_key: str = ""
-    coinbase_exchange_api_secret: str = ""
-    coinbase_exchange_passphrase: str = ""
+    coinbase_exchange_api_secret: str = Field(default="", repr=False)
+    coinbase_exchange_passphrase: str = Field(default="", repr=False)
 
     live_trading_enabled: bool = False
     live_execution_adapter: str = "disabled"
     live_allowed_symbols: list[str] = Field(default_factory=lambda: ["BTC-USD", "ETH-USD"])
     live_max_order_notional_usd: float = 25.0
     live_manual_approval_required: bool = True
-    live_approval_token: str = ""
+    live_approval_token: str = Field(default="", repr=False)
     coinbase_live_order_kill_switch: bool = True
 
     # Bounded numeric settings; from_env reads them through env_number, which names the variable on a bad value.
@@ -98,6 +106,10 @@ class SettingsV2(BaseModel):
 
     @classmethod
     def from_env(cls) -> "SettingsV2":
+        global _jwt_expire_hours_warned
+        if os.getenv("JWT_EXPIRE_HOURS", "").strip() and not _jwt_expire_hours_warned:
+            _jwt_expire_hours_warned = True
+            logger.warning("JWT_EXPIRE_HOURS is deprecated and ignored; set ACCESS_TOKEN_MINUTES (and REFRESH_TOKEN_DAYS) instead.")
         debug = cls.env_bool("DEBUG", False)
         raw_role = os.getenv("RUNTIME_ROLE", "all" if debug else "api")
         runtime_role = RuntimeRole(str(raw_role).strip().lower())
@@ -108,8 +120,11 @@ class SettingsV2(BaseModel):
             runtime_role=runtime_role,
             run_mongo_index_bootstrap=cls.env_bool("RUN_MONGO_INDEX_BOOTSTRAP", debug),
             api_embed_bot_manager=cls.env_bool("API_EMBED_BOT_MANAGER", debug or runtime_role == RuntimeRole.ALL),
+            credentials_public_key_b64=os.getenv("CREDENTIALS_PUBLIC_KEY_B64", "").strip(),
+            credentials_private_key_b64=os.getenv("CREDENTIALS_PRIVATE_KEY_B64", "").strip(),
             jwt_secret=os.getenv("JWT_SECRET") or ("local-debug-placeholder" if debug else ""),
-            jwt_expire_hours=env_number("JWT_EXPIRE_HOURS"),
+            access_token_minutes=env_number("ACCESS_TOKEN_MINUTES"),
+            refresh_token_days=env_number("REFRESH_TOKEN_DAYS"),
             cors_origins=cls.parse_csv(os.getenv("CORS_ORIGINS", "http://localhost:3000")),
             mongo_url=os.getenv("MONGO_URL", "mongodb://localhost:27017"),
             db_name=os.getenv("DB_NAME", "trading_bot"),
@@ -178,6 +193,19 @@ class SettingsV2(BaseModel):
                 raise ValueError("LIVE_EXECUTION_ADAPTER must be coinbase_exchange_v2 in live-trading mode")
             if self.live_manual_approval_required and not self.live_approval_token:
                 raise ValueError("LIVE_APPROVAL_TOKEN must be configured when manual live approval is required")
+        return self
+
+    @model_validator(mode="after")
+    def validate_credential_key_placement(self) -> "SettingsV2":
+        if (
+            not self.debug
+            and self.credentials_private_key_b64
+            and self.runtime_role not in (RuntimeRole.WORKER, RuntimeRole.ALL)
+        ):
+            raise ValueError(
+                "CREDENTIALS_PRIVATE_KEY_B64 may only be set on the worker (or combined 'all') process; "
+                f"runtime role is {self.runtime_role.value}"
+            )
         return self
 
     @staticmethod

@@ -7,11 +7,25 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from app_state import db
 from auth_core import token_version_matches, verify_token
 from services.api_errors_v2 import error_envelope
-from services.authorization_v2 import Scope, effective_scopes, has_scope
+from services.authorization_v2 import Scope, effective_scopes, has_scope, is_admin
 from services.live_pre_submit_safety_service_v2 import LivePreSubmitSafetyServiceV2
 from services.request_context_v2 import get_request_id
 
 LIVE_ORDER_PATHS = {"/api/live-trading/market-buy", "/api/live-trading/market-sell"}
+
+# These routes use the operator's single global exchange key. Until per-member keys (M3) they are admin-only.
+OPERATOR_KEY_PREFIXES = ("/api/live-readonly/", "/api/live-trading/", "/api/live-approvals")
+OPERATOR_KEY_ADMIN_ONLY_MESSAGE = "Live routes use the operator's exchange key and are admin-only until per-member exchange routing (M3)"
+
+
+def is_operator_key_path(path: str) -> bool:
+    for prefix in OPERATOR_KEY_PREFIXES:
+        if prefix.endswith("/"):
+            if path.startswith(prefix):
+                return True
+        elif path == prefix or path.startswith(prefix + "/"):
+            return True
+    return False
 
 
 class ScopeEnforcementMiddlewareV2(BaseHTTPMiddleware):
@@ -92,7 +106,11 @@ class ScopeEnforcementMiddlewareV2(BaseHTTPMiddleware):
         if not payload or "user_id" not in payload:
             return None
         user = await db.users.find_one({"id": payload["user_id"]}, {"_id": 0})
-        if not user or not token_version_matches(payload, user):
+        if not user:
+            return None
+        if user.get("status") == "suspended":
+            return user  # dispatch answers 403 before the token_version check, which suspension bumps
+        if not token_version_matches(payload, user):
             return None
         if not user.get("roles"):
             user["roles"] = ["user"]
@@ -115,15 +133,23 @@ class ScopeEnforcementMiddlewareV2(BaseHTTPMiddleware):
             self.restore_body(request, raw_body)
 
         required_scope = self.required_scope_for(request.method, request.url.path, parsed_body)
-        if not required_scope:
+        operator_key_route = is_operator_key_path(request.url.path) and request.method != "OPTIONS"
+        if not required_scope and not operator_key_route:
             return await call_next(request)
 
         user = await self.load_user(request)
         if not user:
             return self.auth_error(401, "UNAUTHORIZED", "Authentication required")
 
-        if not has_scope(user, required_scope):
+        if user.get("status") == "suspended":
+            return self.auth_error(403, "FORBIDDEN", "Account suspended")
+
+        if required_scope and not has_scope(user, required_scope):
             return self.auth_error(403, "FORBIDDEN", f"Missing required scope: {required_scope}")
+
+        # is_admin, not is_ops_admin: the DEBUG bypass must not open the operator's key to members.
+        if operator_key_route and not is_admin(user):
+            return self.auth_error(403, "FORBIDDEN", OPERATOR_KEY_ADMIN_ONLY_MESSAGE)
 
         if self.is_non_dry_run_live_order(request.method, request.url.path, parsed_body):
             safety_error = await self.verify_live_pre_submit_safety(user)

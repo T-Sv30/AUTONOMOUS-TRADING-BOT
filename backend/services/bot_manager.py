@@ -35,7 +35,11 @@ class BotManager:
 
                 active_configs = await self.db.bot_configs.find({"is_active": True}, {"_id": 0}).to_list(100)
 
+                suspended = await self.suspended_user_ids([config["user_id"] for config in active_configs] + list(self.active_bots.keys()))
+
                 for config in active_configs:
+                    if config["user_id"] in suspended:
+                        continue
                     user_id = config["user_id"]
                     if user_id not in self.active_bots or self.active_bots[user_id].done():
                         acquired = await self.heartbeat.acquire_bot_ownership(user_id)
@@ -47,7 +51,7 @@ class BotManager:
 
                 for user_id in list(self.active_bots.keys()):
                     config = await self.db.bot_configs.find_one({"user_id": user_id})
-                    if not config or not config.get("is_active"):
+                    if not config or not config.get("is_active") or user_id in suspended:
                         logger.info("Stopping bot for user %s", user_id)
                         await self.stop_bot(user_id, reason="config_inactive")
 
@@ -62,6 +66,13 @@ class BotManager:
                 await asyncio.sleep(self.POLL_SECONDS)
 
         await self.stop_manager()
+
+    async def suspended_user_ids(self, user_ids: list[str]) -> set[str]:
+        """One batched query per cycle: which of these users an admin has suspended."""
+        if not user_ids:
+            return set()
+        users = await self.db.users.find({"id": {"$in": list(set(user_ids))}, "status": "suspended"}, {"_id": 0, "id": 1}).to_list(None)
+        return {user["id"] for user in users}
 
     async def start_bot(self, user_id: str):
         """Start a paper bot for a specific user."""

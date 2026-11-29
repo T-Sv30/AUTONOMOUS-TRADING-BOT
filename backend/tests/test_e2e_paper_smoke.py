@@ -16,12 +16,14 @@ os.environ.setdefault("LIVE_EXECUTION_ADAPTER", "disabled")
 
 import httpx
 import pytest
+from auth_helpers import signup_member
 from pymongo.errors import DuplicateKeyError
 
 import auth_core
 from app_factory import create_app
 from app_state import db
 from services.bot_engine import BotEngine
+from services.invite_service_v2 import InviteServiceV2
 from services.ledger_service_v2 import LedgerServiceV2
 from services.mongo_indexes_v2 import MongoIndexServiceV2
 from services.portfolio_service_v2 import PortfolioServiceV2
@@ -75,9 +77,7 @@ async def test_e2e_paper_smoke_api_auth_controlled_execution_reconciliation_and_
             assert health.status_code == 200
             assert health.json()["status"] == "ok"
 
-            signup = await client.post("/api/auth/signup", json={"email": email, "password": password})
-            assert signup.status_code == 200, signup.text
-            signup_body = signup.json()
+            signup_body = await signup_member(client, email, password)
             token = signup_body["access_token"]
             user_id = signup_body["user"]["id"]
             headers = {"Authorization": f"Bearer {token}"}
@@ -233,14 +233,21 @@ async def test_e2e_concurrent_signups_with_one_email_leave_one_user(monkeypatch)
     email = f"signup-race-{uuid.uuid4().hex}@example.com"
     monkeypatch.setattr(auth_core, "db", SlowExistenceCheckDB(db))
     user_ids = []
+    invite_ids = []
 
     try:
+        invites = InviteServiceV2(db)
+        codes = []
+        for _ in range(2):
+            code, invite = await invites.create("signup-race-admin")
+            codes.append(code)
+            invite_ids.append(invite["id"])
         transport = httpx.ASGITransport(app=create_app())
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-            payload = {"email": email, "password": "SignupRacePassword123!"}
+            payload = {"email": email, "password": "SignupRacePassword123!", "accept_terms": True}
             responses = await asyncio.gather(
-                client.post("/api/auth/signup", json=payload),
-                client.post("/api/auth/signup", json=payload),
+                client.post("/api/auth/signup", json={**payload, "invite_code": codes[0]}),
+                client.post("/api/auth/signup", json={**payload, "invite_code": codes[1]}),
             )
         user_ids = [user["id"] for user in await db.users.find({"email": email}, {"_id": 0, "id": 1}).to_list(10)]
         assert len(user_ids) == 1
@@ -249,3 +256,4 @@ async def test_e2e_concurrent_signups_with_one_email_leave_one_user(monkeypatch)
         for user_id in user_ids:
             await cleanup_user(user_id=user_id)
         await cleanup_user(email=email)
+        await db.invites.delete_many({"id": {"$in": invite_ids}})

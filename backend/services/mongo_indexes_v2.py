@@ -54,6 +54,12 @@ class MongoIndexServiceV2:
 
         await create(self.db.users, [("email", 1)], unique=True, name="uniq_users_email")
         await create(self.db.users, [("id", 1)], unique=True, name="uniq_users_id")
+        await create(self.db.invites, [("code_hash", 1)], unique=True, name="uniq_invite_code_hash")
+        await create(self.db.invites, [("id", 1)], unique=True, name="uniq_invite_id")
+        await create(self.db.invites, [("expires_at_ts", 1)], expireAfterSeconds=0, name="invites_expiry_ttl")
+        await create(self.db.refresh_tokens, [("token_hash", 1)], unique=True, name="uniq_refresh_token_hash")
+        await create(self.db.refresh_tokens, [("user_id", 1)], name="refresh_tokens_user")
+        await create(self.db.refresh_tokens, [("expires_at_ts", 1)], expireAfterSeconds=0, name="refresh_tokens_expiry_ttl")
         await create(self.db.bot_configs, [("user_id", 1)], unique=True, name="uniq_bot_config_user")
         await create(self.db.risk_metrics, [("user_id", 1), ("timestamp", -1)], name="risk_metrics_user_timestamp")
         await create(self.db.risk_metrics, [("created_at_ts", 1)], expireAfterSeconds=self.risk_metrics_retention_seconds(), name="risk_metrics_ttl")
@@ -113,6 +119,14 @@ class MongoIndexServiceV2:
         await create(self.db.execution_locks, [("key", 1)], unique=True, name="uniq_execution_lock")
         await create(self.db.execution_locks, [("expires_at", 1)], name="execution_lock_expiry")
         await create(self.db.alerts, [("user_id", 1), ("created_at", -1)], name="alerts_user_created")
+        await create(
+            self.db.exchange_credentials,
+            [("user_id", 1), ("exchange", 1)],
+            unique=True,
+            partialFilterExpression={"status": "active"},
+            name="uniq_active_credential_per_exchange",
+        )
+        await create(self.db.risk_settings_history, [("user_id", 1), ("at", -1)], name="risk_history_user_at")
         await create(self.db.auth_failures, [("email", 1), ("created_at", -1)], name="auth_failures_email_created")
         await drop(self.db.auth_failures, "auth_failures_ttl")
         await create(self.db.auth_failures, [("created_at_ts", 1)], expireAfterSeconds=3600, name="auth_failures_ttl_ts")

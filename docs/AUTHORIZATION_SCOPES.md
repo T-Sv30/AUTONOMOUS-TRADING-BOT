@@ -8,9 +8,19 @@ This document defines the scoped authorization foundation for live-trading readi
 
 | Role | Meaning |
 |---|---|
-| `user` | Default authenticated user |
-| `trader` | User allowed to perform manually approved live execution |
+| `member` | Default authenticated account (stored `user` roles from before M2 read as `member`) |
+| `trader` | Member who also holds `trading:live-execute` for manually approved live execution. Until M3 the live routes are admin-only (see below), so a trader cannot use it over HTTP yet |
 | `admin` | Administrative operator with all scopes |
+
+See `docs/CONFIGURATION.md` ("Roles, invites and admins") for invites, the first-admin bootstrap and `OPS_ADMIN_EMAILS`.
+
+### Operator-key routes are admin-only
+
+`/api/live-readonly/*`, `/api/live-trading/*` and `/api/live-approvals*` use the operator's single Coinbase key. Until per-member exchange routing (M3), `ScopeEnforcementMiddlewareV2` refuses them with 403 for anyone without the `admin` role, whatever their scopes. This check uses the admin role directly, so the `DEBUG` ops bypass never opens it.
+
+### Emergency halts
+
+`ops:halt` lets a member halt its own live orders. Only an admin may create a global halt or release the global halt, another member's halt, or a halt an admin placed (such as `account_suspended`). A member may release only user halts on its own account that it created itself.
 
 ## Scopes
 
@@ -61,6 +71,7 @@ Route scope enforcement is centralized in `ScopeEnforcementMiddlewareV2`. It blo
 | `/api/ops/readiness` | `ops:readiness` |
 | `/api/ops/indexes/ensure` | `ops:indexes` |
 | `/api/ops/emergency-halt` | `ops:halt` |
+| `/api/ops/emergency-halt/release` | `ops:halt` |
 
 ## Why middleware enforcement
 
