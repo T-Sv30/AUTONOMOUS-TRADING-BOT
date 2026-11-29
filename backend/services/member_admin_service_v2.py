@@ -6,6 +6,7 @@ from fastapi import HTTPException
 
 from services.authorization_v2 import Role, is_admin, normalize_roles, public_user
 from services.live_pre_submit_safety_service_v2 import LivePreSubmitSafetyServiceV2
+from services.refresh_token_service_v2 import RefreshTokenServiceV2
 
 ASSIGNABLE_ROLES = {Role.MEMBER.value, Role.TRADER.value, Role.ADMIN.value}
 SUSPENDED = "suspended"
@@ -52,6 +53,7 @@ class MemberAdminServiceV2:
         now = self.now()
         # token_version bump revokes every access token already issued; the 403 check runs before the version check.
         await self.db.users.update_one({"id": user_id}, {"$set": {"status": SUSPENDED, "suspended_at": now}, "$inc": {"token_version": 1}})
+        await RefreshTokenServiceV2(self.db).revoke_user(user_id)
         await self.db.bot_configs.update_many({"user_id": user_id}, {"$set": {"is_active": False, "halt_reason": "account_suspended", "updated_at": now}})
         await LivePreSubmitSafetyServiceV2(self.db).create_halt(user_id=user_id, scope="user", reason="account_suspended", created_by=admin["id"])
         await self.audit(admin, "suspend", user_id, {"reason": reason})

@@ -142,7 +142,8 @@ NUMERIC_SETTINGS = [
     "PAPER_FALLBACK_SPREAD_BPS",
     "LIVE_ORDER_TIMEOUT_SECONDS",
     "RISK_METRICS_RETENTION_DAYS",
-    "JWT_EXPIRE_HOURS",
+    "ACCESS_TOKEN_MINUTES",
+    "REFRESH_TOKEN_DAYS",
 ]
 
 
@@ -171,9 +172,11 @@ def clean_numeric_env(monkeypatch, valid_env):
         ("RISK_METRICS_RETENTION_DAYS", "0"),
         ("RISK_METRICS_RETENTION_DAYS", "3651"),
         ("RISK_METRICS_RETENTION_DAYS", "abc"),
-        ("JWT_EXPIRE_HOURS", "0"),
-        ("JWT_EXPIRE_HOURS", "169"),
-        ("JWT_EXPIRE_HOURS", "abc"),
+        ("ACCESS_TOKEN_MINUTES", "4"),
+        ("ACCESS_TOKEN_MINUTES", "61"),
+        ("ACCESS_TOKEN_MINUTES", "abc"),
+        ("REFRESH_TOKEN_DAYS", "0"),
+        ("REFRESH_TOKEN_DAYS", "31"),
     ],
 )
 def test_malformed_or_out_of_range_numeric_setting_fails_load_naming_it(monkeypatch, clean_numeric_env, name, value):
@@ -192,7 +195,8 @@ def test_malformed_or_out_of_range_numeric_setting_fails_load_naming_it(monkeypa
         ("PAPER_FALLBACK_SPREAD_BPS", "0", "100"),
         ("LIVE_ORDER_TIMEOUT_SECONDS", "1", "60"),
         ("RISK_METRICS_RETENTION_DAYS", "1", "3650"),
-        ("JWT_EXPIRE_HOURS", "1", "168"),
+        ("ACCESS_TOKEN_MINUTES", "5", "60"),
+        ("REFRESH_TOKEN_DAYS", "1", "30"),
     ],
 )
 def test_numeric_settings_accept_their_bounds(monkeypatch, clean_numeric_env, name, low, high):
@@ -220,3 +224,16 @@ def test_paper_adapter_rejects_a_bad_spread_setting_instead_of_defaulting(monkey
     monkeypatch.setenv(name, "abc")
     with pytest.raises(ValueError, match=name):
         PaperExecutionAdapterV2.from_env()
+
+
+def test_jwt_expire_hours_is_deprecated_and_ignored(monkeypatch, clean_numeric_env, caplog):
+    from services import settings_v2
+
+    monkeypatch.setattr(settings_v2, "_jwt_expire_hours_warned", False)
+    monkeypatch.setenv("JWT_EXPIRE_HOURS", "99999")
+    with caplog.at_level("WARNING"):
+        settings = SettingsV2.from_env()
+        SettingsV2.from_env()
+    assert settings.access_token_minutes == 15
+    warnings = [r for r in caplog.records if "JWT_EXPIRE_HOURS" in r.getMessage()]
+    assert len(warnings) == 1 and "ACCESS_TOKEN_MINUTES" in warnings[0].getMessage()

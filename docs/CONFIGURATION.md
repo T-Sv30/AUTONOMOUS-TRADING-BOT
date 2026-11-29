@@ -21,10 +21,17 @@ The backend now centralizes runtime configuration in `services/settings_v2.py`.
 - MongoDB connection config
 - CORS origins
 - JWT secret strength
+- session lengths (see below)
 - ops admin allowlist
 - Coinbase readonly/live credentials
 - manual live-trading gates
 - live-order kill switch
+
+## Sessions
+
+- `ACCESS_TOKEN_MINUTES` (default 15, allowed 5-60): lifetime of the bearer access token.
+- `REFRESH_TOKEN_DAYS` (default 14, allowed 1-30): lifetime of the rotating refresh token. It lives in the `refresh_token` cookie (HttpOnly, SameSite=Strict, Path=/api/auth, Secure unless `DEBUG`). `POST /api/auth/refresh` rotates it; presenting an already-used token revokes every session of that user.
+- `JWT_EXPIRE_HOURS` is removed. If it is still set, one deprecation warning is logged and the value is ignored.
 
 ## Redacted report
 

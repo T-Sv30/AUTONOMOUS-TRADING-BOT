@@ -1,14 +1,29 @@
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app_state import db, logger
-from auth_core import TokenResponse, UserCreate, UserLogin, get_current_user, login, logout_all, signup
+from auth_core import (
+    REFRESH_COOKIE,
+    TokenResponse,
+    UserCreate,
+    UserLogin,
+    clear_refresh_cookie,
+    get_current_user,
+    login,
+    logout_all,
+    refresh_session,
+    signup,
+    start_session,
+)
 from services.advanced_risk_manager import AdvancedRiskManager
+from services.api_errors_v2 import error_envelope, request_id_from
 from services.market_data_service import MarketDataService
 from services.paper_execution_adapter_v2 import PaperExecutionAdapterV2
 from services.portfolio_service_v2 import FILLED_STATUSES, PortfolioServiceV2
+from services.refresh_token_service_v2 import RefreshTokenServiceV2
 
 api_router = APIRouter(prefix="/api")
 
@@ -56,13 +71,43 @@ def client_ip(request: Request) -> str:
 
 
 @api_router.post("/auth/signup", response_model=TokenResponse)
-async def signup_route(user_data: UserCreate, request: Request):
-    return await signup(user_data, client_ip(request))
+async def signup_route(user_data: UserCreate, request: Request, response: Response):
+    token_response = await signup(user_data, client_ip(request))
+    await start_session(response, token_response.user["id"])
+    return token_response
 
 
 @api_router.post("/auth/login", response_model=TokenResponse)
-async def login_route(credentials: UserLogin, request: Request):
-    return await login(credentials, client_ip(request))
+async def login_route(credentials: UserLogin, request: Request, response: Response):
+    token_response = await login(credentials, client_ip(request))
+    await start_session(response, token_response.user["id"])
+    return token_response
+
+
+@api_router.post("/auth/refresh", response_model=TokenResponse)
+async def refresh_route(request: Request, response: Response):
+    token_response = await refresh_session(request.cookies.get(REFRESH_COOKIE), response)
+    if token_response is None:
+        request_id = request_id_from(request)
+        failure = JSONResponse(
+            status_code=401,
+            content=error_envelope(code="UNAUTHORIZED", message="Invalid refresh token", request_id=request_id, details={"status_code": 401}),
+            headers={"X-Request-ID": request_id},
+        )
+        clear_refresh_cookie(failure)
+        return failure
+    return token_response
+
+
+@api_router.post("/auth/logout")
+async def logout_route(request: Request, response: Response):
+    token = request.cookies.get(REFRESH_COOKIE)
+    service = RefreshTokenServiceV2(db)
+    family_id = await service.family_of(token) if token else None
+    if family_id:
+        await service.revoke_family(family_id)
+    clear_refresh_cookie(response)
+    return {"status": "ok"}
 
 
 @api_router.post("/auth/logout-all")

@@ -10,6 +10,7 @@ from services.env_numbers_v2 import env_number
 from services.market_data_service import resolve_market_data_source
 
 logger = logging.getLogger(__name__)
+_jwt_expire_hours_warned = False  # the JWT_EXPIRE_HOURS deprecation warning is logged once per process
 
 
 KILL_SWITCH_OFF_VALUES = frozenset({"0", "false", "no", "off"})
@@ -59,8 +60,9 @@ class SettingsV2(BaseModel):
     credentials_private_key_b64: str = ""
 
     jwt_secret: str = ""
-    # Access token lifetime. Short by default; revocation is per user through token_version.
-    jwt_expire_hours: int = Field(default=12, ge=1, le=168)
+    # Access token lifetime is short; the refresh cookie keeps members signed in. Revocation is per user through token_version.
+    access_token_minutes: int = Field(default=15, ge=5, le=60)
+    refresh_token_days: int = Field(default=14, ge=1, le=30)
     cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:3000"])
     mongo_url: str = "mongodb://localhost:27017"
     db_name: str = "trading_bot"
@@ -102,6 +104,10 @@ class SettingsV2(BaseModel):
 
     @classmethod
     def from_env(cls) -> "SettingsV2":
+        global _jwt_expire_hours_warned
+        if os.getenv("JWT_EXPIRE_HOURS", "").strip() and not _jwt_expire_hours_warned:
+            _jwt_expire_hours_warned = True
+            logger.warning("JWT_EXPIRE_HOURS is deprecated and ignored; set ACCESS_TOKEN_MINUTES (and REFRESH_TOKEN_DAYS) instead.")
         debug = cls.env_bool("DEBUG", False)
         raw_role = os.getenv("RUNTIME_ROLE", "all" if debug else "api")
         runtime_role = RuntimeRole(str(raw_role).strip().lower())
@@ -115,7 +121,8 @@ class SettingsV2(BaseModel):
             credentials_public_key_b64=os.getenv("CREDENTIALS_PUBLIC_KEY_B64", "").strip(),
             credentials_private_key_b64=os.getenv("CREDENTIALS_PRIVATE_KEY_B64", "").strip(),
             jwt_secret=os.getenv("JWT_SECRET") or ("local-debug-placeholder" if debug else ""),
-            jwt_expire_hours=env_number("JWT_EXPIRE_HOURS"),
+            access_token_minutes=env_number("ACCESS_TOKEN_MINUTES"),
+            refresh_token_days=env_number("REFRESH_TOKEN_DAYS"),
             cors_origins=cls.parse_csv(os.getenv("CORS_ORIGINS", "http://localhost:3000")),
             mongo_url=os.getenv("MONGO_URL", "mongodb://localhost:27017"),
             db_name=os.getenv("DB_NAME", "trading_bot"),
