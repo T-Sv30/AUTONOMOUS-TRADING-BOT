@@ -273,3 +273,24 @@ async def test_duplicate_at_promote_returns_409_and_leaves_one_active(sealer):
         assert await db.exchange_credentials.count_documents({"user_id": user_id, "status": "active"}) == 1
         assert await db.exchange_credentials.count_documents({"user_id": user_id, "status": "pending"}) == 0
         assert (await db.exchange_credentials.find_one({"user_id": user_id, "status": "active"}))["id"] == competitor_id
+
+
+@pytest.mark.asyncio
+async def test_failed_promote_restores_the_previous_key(sealer):
+    async with member_client(sealer, FakeChecker(view_trade())) as (client, user_id):
+        first = (await client.post("/api/exchange-keys", json=payload())).json()
+
+        async def broken_promote(*args, **kwargs):
+            raise AutoReconnect("network down")
+
+        app = create_app()
+        service = ExchangeCredentialServiceV2(db_with(update_one=broken_promote), sealer, {"coinbase_advanced": FakeChecker(view_trade())})
+        app.dependency_overrides[get_exchange_credential_service] = lambda: service
+        transport = httpx.ASGITransport(app=app, client=("10.7.7.9", 40000), raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver", headers=client.headers) as failing:
+            response = await failing.post("/api/exchange-keys", json=payload(api_key="organizations/org-1/apiKeys/key-wxyz9999"))
+        assert response.status_code == 500
+        old = await db.exchange_credentials.find_one({"id": first["id"]})
+        assert old["status"] == "active" and old["sealed"]["wrapped_key"] and "replaced_by" not in old
+        assert await db.exchange_credentials.count_documents({"user_id": user_id, "status": "pending"}) == 0
+        assert await db.exchange_credentials.count_documents({"user_id": user_id}) == 1

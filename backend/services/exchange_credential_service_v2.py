@@ -69,25 +69,39 @@ class ExchangeCredentialServiceV2:
             "checked_at": now.isoformat(),
             "created_at": now.isoformat(),
         }
-        # The new record goes in as "pending" (outside the partial unique index) so a failure here
-        # cannot cost the member the key that already works.
+        # The new record goes in as "pending" (outside the partial unique index). The old record keeps its
+        # sealed key until the new one is active, so no failure here can leave the member without a key.
         credentials = self.db.exchange_credentials
         await credentials.insert_one(dict(record))
+        replaced_filter = {"replaced_by": record["id"], "status": "replaced"}
         try:
             await credentials.update_many(
                 {"user_id": user_id, "exchange": exchange, "status": "active"},
-                {"$set": {"status": "replaced", "replaced_at": now.isoformat()}, "$unset": {"sealed": ""}},
+                {"$set": {"status": "replaced", "replaced_at": now.isoformat(), "replaced_by": record["id"]}},
             )
             await credentials.update_one({"id": record["id"], "user_id": user_id, "status": "pending"}, {"$set": {"status": "active"}})
         except DuplicateKeyError:
+            # A concurrent connect holds the active slot, so the old key cannot be reactivated: it stays replaced.
+            await self._drop_sealed_of_replaced(credentials, record["id"])
             await credentials.delete_one({"id": record["id"], "status": "pending"})
             raise HTTPException(status_code=409, detail="Another key connection for this exchange is in progress") from None
-        except BaseException:
-            await credentials.delete_one({"id": record["id"], "status": "pending"})
+        except Exception:
+            try:
+                await credentials.update_many(replaced_filter, {"$set": {"status": "active"}, "$unset": {"replaced_by": ""}})
+            finally:
+                await credentials.delete_one({"id": record["id"], "status": "pending"})
             raise
+        await self._drop_sealed_of_replaced(credentials, record["id"])
         record["status"] = "active"
         log_event(logger, logging.INFO, "credential_connected", user_id=user_id, exchange=exchange)
         return public_credential(record)
+
+    async def _drop_sealed_of_replaced(self, credentials, new_id: str) -> None:
+        """Best effort: a failure leaves a sealed blob on a replaced record, which is harmless and must not fail the request."""
+        try:
+            await credentials.update_many({"replaced_by": new_id}, {"$unset": {"sealed": ""}})
+        except Exception:
+            log_event(logger, logging.WARNING, "credential_replaced_cleanup_failed")
 
     async def list(self, user_id: str) -> list[dict[str, Any]]:
         cursor = self.db.exchange_credentials.find({"user_id": user_id, "status": {"$nin": ["deleted", "pending"]}}, {"_id": 0, "sealed": 0}).sort("created_at", -1)
