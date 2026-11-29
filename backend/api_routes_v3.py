@@ -317,7 +317,14 @@ async def verify_audit_chain(current_user: dict = Depends(get_current_user)):
 
 @api_router.get("/ops/workers")
 async def get_worker_status(current_user: dict = Depends(get_current_user), limit: int = Query(100, ge=1, le=500)):
-    return await WorkerHeartbeatServiceV2(db).list_workers(limit=limit)
+    report = await WorkerHeartbeatServiceV2(db).list_workers(limit=limit)
+    if not is_admin(current_user):
+        # active_bots holds the user ids whose bot a worker runs, and metadata can carry error text:
+        # a member sees only their own bot. is_admin, not is_ops_admin: the DEBUG bypass must not apply.
+        for worker in report["workers"]:
+            worker["active_bots"] = [user_id for user_id in worker.get("active_bots") or [] if user_id == current_user["id"]]
+            worker.pop("metadata", None)
+    return report
 
 
 @api_router.post("/ops/workers/stale-alerts")
