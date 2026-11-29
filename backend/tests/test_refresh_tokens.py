@@ -52,6 +52,15 @@ def with_cookie(value: str) -> dict:
     return {"Cookie": f"{COOKIE}={value}"}
 
 
+async def age_use_past_grace(token: str) -> None:
+    """Move a used token's use outside the reuse grace window, so a replay counts as theft."""
+    from services.refresh_token_service_v2 import REUSE_GRACE_SECONDS, hash_token
+
+    used_at = (datetime.now(UTC) - timedelta(seconds=REUSE_GRACE_SECONDS + 5)).isoformat()
+    result = await db.refresh_tokens.update_one({"token_hash": hash_token(token)}, {"$set": {"used_at": used_at}})
+    assert result.matched_count == 1
+
+
 async def cleanup(*users: dict) -> None:
     for user in users:
         await db.users.delete_many({"id": user["id"]})
@@ -107,6 +116,7 @@ async def test_reused_refresh_token_revokes_every_session():
             fresh_access = bearer(refreshed.json())
             assert (await client.get("/api/bot-config", headers=fresh_access)).status_code == 200
 
+            await age_use_past_grace(token_a)
             reuse = await client.post("/api/auth/refresh", headers=with_cookie(token_a))
             assert reuse.status_code == 401, reuse.text
             # The family is dead: the newest token and every access token issued so far stop working.
@@ -114,6 +124,29 @@ async def test_reused_refresh_token_revokes_every_session():
             assert owner.status_code == 401, owner.text
             assert (await client.get("/api/bot-config", headers=bearer(body))).status_code == 401
             assert (await client.get("/api/bot-config", headers=fresh_access)).status_code == 401
+        finally:
+            await cleanup(body["user"])
+
+
+@pytest.mark.asyncio
+async def test_reuse_within_grace_is_refused_without_revoking_sessions():
+    """A second tab or a lost response replays the token at once: it gets 401, and the new session lives on."""
+    async with client_from() as client:
+        body = await signup_member(client, new_email(), PASSWORD)
+        try:
+            token_a = client.cookies.get(COOKIE)
+            refreshed = await client.post("/api/auth/refresh")
+            assert refreshed.status_code == 200, refreshed.text
+            token_b = client.cookies.get(COOKIE)
+            fresh_access = bearer(refreshed.json())
+
+            replay = await client.post("/api/auth/refresh", headers=with_cookie(token_a))
+            assert replay.status_code == 401, replay.text
+            assert "access_token" not in replay.text
+            # Nothing was revoked: the newest refresh token and the fresh access token still work.
+            assert (await client.get("/api/bot-config", headers=fresh_access)).status_code == 200
+            owner = await client.post("/api/auth/refresh", headers=with_cookie(token_b))
+            assert owner.status_code == 200, owner.text
         finally:
             await cleanup(body["user"])
 
@@ -196,6 +229,7 @@ async def test_reuse_revokes_other_login_families_too():
             assert token_b
             token_a = client_a.cookies.get(COOKIE)
             assert (await client_a.post("/api/auth/refresh")).status_code == 200
+            await age_use_past_grace(token_a)
             assert (await client_a.post("/api/auth/refresh", headers=with_cookie(token_a))).status_code == 401
             other = await client_b.post("/api/auth/refresh", headers=with_cookie(token_b))
             assert other.status_code == 401, other.text

@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.middleware.cors import CORSMiddleware
@@ -10,7 +10,9 @@ from api_routes import api_router
 from app_state import lifespan
 from runtime_config import CORS_ORIGINS
 from services.api_errors_v2 import http_exception_handler, unhandled_exception_handler, validation_exception_handler
+from services.client_ip_v2 import client_ip, proxy_resolution_ok
 from services.operational_readiness_v2 import OperationalReadinessServiceV2
+from services.rate_limit_v2 import RateLimitMiddlewareV2, app_has_rate_limiter
 from services.request_context_v2 import RequestContextMiddlewareV2
 from services.scope_enforcement_middleware_v2 import ScopeEnforcementMiddlewareV2
 from services.security_headers_v2 import SecurityHeadersMiddlewareV2
@@ -27,8 +29,12 @@ async def fresh_worker_heartbeat(db) -> bool:
     return any(not worker.get("stale") and worker.get("status") not in {"stopped", "stopping"} for worker in workers)
 
 
-async def readiness_failures(strict: bool) -> list[str]:
-    """Names of the failed readiness checks. Only names leave the process: no settings, errors or secrets."""
+async def readiness_failures(strict: bool, app: FastAPI | None = None) -> list[str]:
+    """Names of the failed readiness checks. Only names leave the process: no settings, errors or secrets.
+
+    With the app, strict readiness also inspects what is really running: the rate limiter must be in the
+    middleware stack, and no forwarded request from an untrusted proxy may have been seen recently.
+    """
     service = OperationalReadinessServiceV2()
     db = app_state.db  # read at request time so tests and ops tooling can swap the database
     failed: list[str] = []
@@ -45,6 +51,11 @@ async def readiness_failures(strict: bool) -> list[str]:
         failed.append("settings")
     if strict and not (database_ready and await fresh_worker_heartbeat(db)):
         failed.append("worker_heartbeat")
+    if strict and app is not None:
+        if not app_has_rate_limiter(app):
+            failed.append("rate_limiter")
+        if not proxy_resolution_ok():
+            failed.append("client_ip_resolution")
     return failed
 
 
@@ -60,8 +71,9 @@ def create_app() -> FastAPI:
         return {"status": "ok", "service": SERVICE_NAME}
 
     @app.get("/readyz")
-    async def readyz(strict: bool = False):
-        failed = await readiness_failures(strict)
+    async def readyz(request: Request, strict: bool = False):
+        client_ip(request)  # observe this request too: a proxied readiness probe exposes an untrusted proxy
+        failed = await readiness_failures(strict, request.app)
         if failed:
             return JSONResponse(status_code=503, content={"status": "not_ready", "service": SERVICE_NAME, "strict": strict, "failed_checks": failed})
         return {"status": "ready", "service": SERVICE_NAME, "strict": strict}
@@ -75,6 +87,8 @@ def create_app() -> FastAPI:
     app.include_router(exchange_key_router)
     app.add_middleware(SecurityHeadersMiddlewareV2)
     app.add_middleware(ScopeEnforcementMiddlewareV2)
+    # Inside RequestContext, so a 429 carries the request id; outside scope checks, so floods stop early.
+    app.add_middleware(RateLimitMiddlewareV2)
     app.add_middleware(RequestContextMiddlewareV2)
     app.add_middleware(
         CORSMiddleware,

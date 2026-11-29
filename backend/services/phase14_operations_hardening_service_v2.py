@@ -143,7 +143,7 @@ class Phase14OperationsHardeningServiceV2:
                 name="rate_limiting_enabled",
                 passed=cls.bool_value(config, "rate_limiting_enabled"),
                 severity="critical",
-                detail="API rate limiting must be enabled for production operation.",
+                detail="The rate-limit middleware must be running and client IPs must resolve through a trusted proxy.",
                 observed={"rate_limiting_enabled": config.get("rate_limiting_enabled")},
             ),
             OperationsCheck(
@@ -200,7 +200,12 @@ class Phase14OperationsHardeningServiceV2:
         unsigned_reports = [report for report in complete_reports if report.get("live_order_id") not in signed_order_ids]
         active_halts = await self.db.live_halts.find({"active": True}, {"_id": 0}).limit(100).to_list(100)
         stale_workers = await self.db.worker_heartbeats.find({"status": "stale"}, {"_id": 0}).limit(100).to_list(100)
+        from services.client_ip_v2 import proxy_resolution_ok
+        from services.rate_limit_v2 import limiter_installed
+
         return {
+            # Observed in this process, never taken from the operator's config: these override any claim.
+            "rate_limiting_enabled": limiter_installed() and proxy_resolution_ok(),
             "pending_reconciliation_count": len(pending),
             "unsigned_completed_report_count": len(unsigned_reports),
             "active_halt_count": len(active_halts),

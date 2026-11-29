@@ -12,6 +12,11 @@ from datetime import UTC, datetime, timedelta
 
 from runtime_config import REFRESH_TOKEN_DAYS
 
+# A token presented again this soon after its use is most likely the same browser: a second tab without
+# Web Locks, or a response lost on the network. That request gets 401 and nothing else, so it never
+# yields a token, and the user's other sessions survive. Later reuse still revokes everything.
+REUSE_GRACE_SECONDS = 10
+
 
 def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
@@ -49,6 +54,8 @@ class RefreshTokenServiceV2:
         if claimed is None:
             existing = await self.db.refresh_tokens.find_one({"token_hash": token_hash})
             if existing and existing.get("used_at") is not None:
+                if self.within_reuse_grace(existing["used_at"], now):
+                    return None
                 # Two parties hold this token: end every session of the user, not just this family.
                 await self.revoke_user(existing["user_id"])
                 await self.db.users.update_one({"id": existing["user_id"]}, {"$inc": {"token_version": 1}})
@@ -57,6 +64,14 @@ class RefreshTokenServiceV2:
         if not user or user.get("status") == "suspended":
             return None
         return claimed["user_id"], await self.issue(claimed["user_id"], claimed["family_id"])
+
+    @staticmethod
+    def within_reuse_grace(used_at: str, now: datetime) -> bool:
+        try:
+            used = datetime.fromisoformat(used_at)
+        except (TypeError, ValueError):
+            return False
+        return timedelta(0) <= now - used <= timedelta(seconds=REUSE_GRACE_SECONDS)
 
     async def revoke_family(self, family_id: str) -> None:
         await self.db.refresh_tokens.update_many({"family_id": family_id}, {"$set": {"revoked": True}})

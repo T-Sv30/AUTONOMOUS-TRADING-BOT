@@ -5,6 +5,7 @@ import signal
 from app_state import client, db
 from runtime_config import RUNTIME_ROLE, RuntimeRole
 from services.bot_manager import BotManager
+from services.credential_sweep_v2 import CredentialSweepV2
 from services.structured_logging import configure_logging, log_event
 
 configure_logging()
@@ -40,6 +41,7 @@ async def run_worker() -> None:
 
     log_event(logger, logging.INFO, "worker_starting", runtime_role=RUNTIME_ROLE.value)
     manager_task = asyncio.create_task(manager.start_manager(), name="bot-manager")
+    sweep_task = asyncio.create_task(CredentialSweepV2(db).run_forever(stop_event.is_set), name="credential-sweep")
     try:
         await stop_event.wait()
     except asyncio.CancelledError:
@@ -47,6 +49,11 @@ async def run_worker() -> None:
         raise
     finally:
         manager.running = False
+        sweep_task.cancel()
+        try:
+            await sweep_task
+        except asyncio.CancelledError:
+            pass
         manager_task.cancel()
         try:
             await manager_task
