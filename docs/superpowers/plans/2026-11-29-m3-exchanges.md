@@ -13,7 +13,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-11-24-premium-upgrade-design.md`, section "Milestone 3: Exchanges via ccxt". This plan also draws on the M2 architecture review of 2026-11-29 and the owner's decisions recorded below.
 
-**Status:** Draft for owner review. M3 starts after PR #5 and the M2 follow-up PR (#6) are merged.
+**Status:** Draft for owner review. PR #5 and PR #6 are merged (main 6d2b4d1). Execution starts once the owner approves the decisions below.
 
 ## Opening: what must exist before any per-member live trading
 
@@ -58,7 +58,7 @@ These are the plan's own calls. Approve or change them before execution.
 
 ## Global Constraints
 
-- **Branch and PR:** one branch, `feat/m3-exchanges`, cut from `main` after #5 and #6 merge. One PR, and the owner merges. Batch A may go up first as its own PR if the owner prefers.
+- **Branch and PR:** one branch, `feat/m3-exchanges`, brought up to date with `main` after #5 and #6 merged. One PR, and the owner merges. Batch A may go up first as its own PR if the owner prefers.
 - **Safety only gets stricter.** Nothing may weaken the kill switch, the live gate, approval challenges, halts or the paper-to-live stages.
 - **No live exchange calls in tests or CI.** Adapters take an injected exchange object. Tests use recorded responses under `backend/tests/fixtures/ccxt_*`.
 - **Secrets never reach Mongo, logs, alerts or responses in plain text.** The plaintext exists only inside the worker, for the life of one adapter.
