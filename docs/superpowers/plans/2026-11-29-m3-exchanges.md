@@ -13,7 +13,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-11-24-premium-upgrade-design.md`, section "Milestone 3: Exchanges via ccxt". This plan also draws on the M2 architecture review of 2026-11-29 and the owner's decisions recorded below.
 
-**Status:** Draft for owner review. PR #5 and PR #6 are merged (main 6d2b4d1). Execution starts once the owner approves the decisions below.
+**Status:** Approved. The owner approved all 7 decisions below and Batch A execution on 2026-11-29. PR #5 and PR #6 are merged (main 6d2b4d1).
 
 ## Opening: what must exist before any per-member live trading
 
@@ -46,7 +46,7 @@ A stored credential is re-checked with the same `KeyPermissions` checkers M2 use
 
 ## Decisions for the owner
 
-These are the plan's own calls. Approve or change them before execution.
+These are the plan's own calls. The owner approved all 7 on 2026-11-29.
 
 1. **One ledger, two books.** Ledger entries gain `book: "paper" | "live"`. Existing entries have no `book` field and read as paper. Every paper reader (`rebuild_from_ledger`, `reconcile`, portfolio state) filters to paper. The alternative is a separate `live_ledger_entries` collection, which is safer against a missed filter but duplicates the ledger code. The plan keeps one collection and adds a test that every ledger query names a book.
 2. **Daily loss counts realized and unrealized.** "Daily loss" is the live book's realized P&L since 00:00 UTC, plus the unrealized P&L of open live positions marked at the exchange's current bid. Fees count as losses. Realized-only would let a falling open position slip past the limit.
