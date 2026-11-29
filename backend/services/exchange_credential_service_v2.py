@@ -28,6 +28,7 @@ def public_credential(record: dict[str, Any]) -> dict[str, Any]:
         "label": record.get("label"),
         "key_last4": record["key_last4"],
         "permissions": permissions,
+        "ip_allowlist": (record.get("permissions") or {}).get("ip_allowlist"),
         "status": record["status"],
         "checked_at": record.get("checked_at"),
         "created_at": record.get("created_at"),
@@ -56,10 +57,6 @@ class ExchangeCredentialServiceV2:
             raise HTTPException(status_code=400, detail=WITHDRAW_MESSAGE)
         sealed = self.sealer.seal({"api_key": api_key, "api_secret": api_secret})
         now = datetime.now(UTC)
-        await self.db.exchange_credentials.update_many(
-            {"user_id": user_id, "exchange": exchange, "status": "active"},
-            {"$set": {"status": "replaced", "replaced_at": now.isoformat()}, "$unset": {"sealed": ""}},
-        )
         record = {
             "id": str(uuid.uuid4()),
             "user_id": user_id,
@@ -68,19 +65,32 @@ class ExchangeCredentialServiceV2:
             "key_last4": api_key[-4:],
             "sealed": sealed,
             "permissions": asdict(permissions),
-            "status": "active",
+            "status": "pending",
             "checked_at": now.isoformat(),
             "created_at": now.isoformat(),
         }
+        # The new record goes in as "pending" (outside the partial unique index) so a failure here
+        # cannot cost the member the key that already works.
+        credentials = self.db.exchange_credentials
+        await credentials.insert_one(dict(record))
         try:
-            await self.db.exchange_credentials.insert_one(dict(record))
+            await credentials.update_many(
+                {"user_id": user_id, "exchange": exchange, "status": "active"},
+                {"$set": {"status": "replaced", "replaced_at": now.isoformat()}, "$unset": {"sealed": ""}},
+            )
+            await credentials.update_one({"id": record["id"], "user_id": user_id, "status": "pending"}, {"$set": {"status": "active"}})
         except DuplicateKeyError:
+            await credentials.delete_one({"id": record["id"], "status": "pending"})
             raise HTTPException(status_code=409, detail="Another key connection for this exchange is in progress") from None
+        except BaseException:
+            await credentials.delete_one({"id": record["id"], "status": "pending"})
+            raise
+        record["status"] = "active"
         log_event(logger, logging.INFO, "credential_connected", user_id=user_id, exchange=exchange)
         return public_credential(record)
 
     async def list(self, user_id: str) -> list[dict[str, Any]]:
-        cursor = self.db.exchange_credentials.find({"user_id": user_id, "status": {"$ne": "deleted"}}, {"_id": 0, "sealed": 0}).sort("created_at", -1)
+        cursor = self.db.exchange_credentials.find({"user_id": user_id, "status": {"$nin": ["deleted", "pending"]}}, {"_id": 0, "sealed": 0}).sort("created_at", -1)
         return [public_credential(record) async for record in cursor]
 
     async def delete(self, user_id: str, credential_id: str) -> bool:

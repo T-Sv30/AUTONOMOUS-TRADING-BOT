@@ -15,9 +15,11 @@ os.environ.setdefault("RUN_MONGO_INDEX_BOOTSTRAP", "false")
 import logging
 import random
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 
 import httpx
 import pytest
+from pymongo.errors import AutoReconnect, DuplicateKeyError
 from auth_helpers import signup_member
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -52,6 +54,27 @@ class FakeChecker:
         return self.permissions
 
 
+def assert_secret_not_logged(caplog):
+    assert SECRET not in caplog.text
+    for record in caplog.records:
+        assert SECRET not in "".join(str(value) for value in record.__dict__.values())
+
+
+class ProxyCollection:
+    """Delegates to the real collection; chosen methods are replaced to inject failures."""
+
+    def __init__(self, real, **overrides):
+        self._real = real
+        self._overrides = overrides
+
+    def __getattr__(self, name):
+        return self._overrides.get(name) or getattr(self._real, name)
+
+
+def db_with(**overrides):
+    return SimpleNamespace(exchange_credentials=ProxyCollection(db.exchange_credentials, **overrides))
+
+
 def view_trade(withdraw: bool = False) -> KeyPermissions:
     return KeyPermissions(can_view=True, can_trade=True, can_withdraw=withdraw, raw=["wallet:accounts:read"], ip_allowlist=["1.2.3.4"])
 
@@ -62,7 +85,7 @@ async def member_client(sealer, checker):
     service = ExchangeCredentialServiceV2(db, sealer, {"coinbase_advanced": checker, "kraken": checker})
     app.dependency_overrides[get_exchange_credential_service] = lambda: service
     ip = f"10.{random.randint(0, 255)}.{random.randint(0, 255)}.{random.randint(1, 254)}"
-    transport = httpx.ASGITransport(app=app, client=(ip, 40000))
+    transport = httpx.ASGITransport(app=app, client=(ip, 40000), raise_app_exceptions=False)
     email = f"keys-{uuid.uuid4().hex[:10]}@example.com"
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
         body = await signup_member(client, email, PASSWORD)
@@ -80,18 +103,22 @@ def payload(**overrides):
 
 
 @pytest.mark.asyncio
-async def test_withdraw_capable_key_is_rejected_and_not_stored(sealer):
+async def test_withdraw_capable_key_is_rejected_and_not_stored(sealer, caplog):
     async with member_client(sealer, FakeChecker(view_trade(withdraw=True))) as (client, user_id):
-        response = await client.post("/api/exchange-keys", json=payload())
+        with caplog.at_level(logging.DEBUG, logger=None):
+            response = await client.post("/api/exchange-keys", json=payload())
+        assert_secret_not_logged(caplog)
         assert response.status_code == 400
         assert "withdraw" in response.json()["error"]["message"]
         assert await db.exchange_credentials.count_documents({"user_id": user_id}) == 0
 
 
 @pytest.mark.asyncio
-async def test_permission_check_failure_rejects_the_key(sealer):
+async def test_permission_check_failure_rejects_the_key(sealer, caplog):
     async with member_client(sealer, FakeChecker(error=KeyCheckError("timeout"))) as (client, user_id):
-        response = await client.post("/api/exchange-keys", json=payload())
+        with caplog.at_level(logging.DEBUG, logger=None):
+            response = await client.post("/api/exchange-keys", json=payload())
+        assert_secret_not_logged(caplog)
         assert response.status_code == 400
         assert response.json()["error"]["message"] == "The exchange could not confirm this key's permissions"
         assert SECRET not in response.text
@@ -119,7 +146,8 @@ async def test_connect_response_shows_only_last_four(sealer):
             assert API_KEY not in text
             assert SECRET not in text
             assert "S3CR3T" not in text
-            assert "raw" not in body["permissions"] and "ip_allowlist" not in body["permissions"]
+            assert "raw" not in body["permissions"] and "raw" not in body and "ip_allowlist" not in body["permissions"]
+            assert body["ip_allowlist"] == ["1.2.3.4"]
         assert response.json()["permissions"]["can_trade"] is True
         stored = await db.exchange_credentials.find_one({"user_id": user_id})
         assert stored["sealed"]["wrapped_key"]
@@ -199,3 +227,49 @@ async def test_exchange_keys_require_authentication(sealer):
     transport = httpx.ASGITransport(app=create_app(), client=("10.9.9.9", 40000))
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
         assert (await client.get("/api/exchange-keys")).status_code in (401, 403)
+
+
+@pytest.mark.asyncio
+async def test_failed_insert_keeps_the_previous_key_active(sealer):
+    async with member_client(sealer, FakeChecker(view_trade())) as (client, user_id):
+        first = (await client.post("/api/exchange-keys", json=payload())).json()
+
+        async def broken_insert(*args, **kwargs):
+            raise AutoReconnect("network down")
+
+        app = create_app()
+        service = ExchangeCredentialServiceV2(db_with(insert_one=broken_insert), sealer, {"coinbase_advanced": FakeChecker(view_trade())})
+        app.dependency_overrides[get_exchange_credential_service] = lambda: service
+        transport = httpx.ASGITransport(app=app, client=("10.7.7.7", 40000), raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver", headers=client.headers) as failing:
+            response = await failing.post("/api/exchange-keys", json=payload(api_key="organizations/org-1/apiKeys/key-wxyz9999"))
+        assert response.status_code == 500
+        old = await db.exchange_credentials.find_one({"id": first["id"]})
+        assert old["status"] == "active" and old["sealed"]["wrapped_key"]
+        assert await db.exchange_credentials.count_documents({"user_id": user_id}) == 1
+
+
+@pytest.mark.asyncio
+async def test_duplicate_at_promote_returns_409_and_leaves_one_active(sealer):
+    async with member_client(sealer, FakeChecker(view_trade())) as (client, user_id):
+        await client.post("/api/exchange-keys", json=payload())
+        competitor_id = str(uuid.uuid4())
+
+        async def losing_promote(*args, **kwargs):
+            # A concurrent connect wins the unique slot just before this promote.
+            await db.exchange_credentials.insert_one(
+                {"id": competitor_id, "user_id": user_id, "exchange": "coinbase_advanced", "key_last4": "0000", "status": "active", "created_at": "x", "permissions": {}}
+            )
+            raise DuplicateKeyError("E11000 duplicate key")
+
+        app = create_app()
+        service = ExchangeCredentialServiceV2(db_with(update_one=losing_promote), sealer, {"coinbase_advanced": FakeChecker(view_trade())})
+        app.dependency_overrides[get_exchange_credential_service] = lambda: service
+        transport = httpx.ASGITransport(app=app, client=("10.7.7.8", 40000), raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver", headers=client.headers) as racing:
+            response = await racing.post("/api/exchange-keys", json=payload(api_key="organizations/org-1/apiKeys/key-wxyz9999"))
+        assert response.status_code == 409
+        assert response.json()["error"]["message"] == "Another key connection for this exchange is in progress"
+        assert await db.exchange_credentials.count_documents({"user_id": user_id, "status": "active"}) == 1
+        assert await db.exchange_credentials.count_documents({"user_id": user_id, "status": "pending"}) == 0
+        assert (await db.exchange_credentials.find_one({"user_id": user_id, "status": "active"}))["id"] == competitor_id
