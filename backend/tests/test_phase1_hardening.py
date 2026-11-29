@@ -62,7 +62,7 @@ def test_create_app_cors_middleware_uses_validated_settings():
 
     assert len(cors) == 1
     assert cors[0].kwargs["allow_origins"] == SETTINGS.cors_origins
-    assert cors[0].kwargs["allow_methods"] == ["GET", "POST", "OPTIONS"]
+    assert cors[0].kwargs["allow_methods"] == ["GET", "POST", "DELETE", "OPTIONS"]
     assert "Authorization" in cors[0].kwargs["allow_headers"]
 
 
