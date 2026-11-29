@@ -7,8 +7,9 @@ from pydantic import BaseModel, Field, StrictBool
 from api_routes_v2 import api_router
 from app_state import db
 from auth_core import get_current_user
-from runtime_config import DEBUG, OPS_ADMIN_EMAILS, OPS_ADMIN_ENABLED
+from runtime_config import DEBUG, OPS_ADMIN_ENABLED
 from services.alert_service import AlertService
+from services.authorization_v2 import is_admin
 from services.backtesting_service_v2 import BacktestConfig, BacktestingServiceV2
 from services.coinbase_live_execution_adapter_v2 import CoinbaseLiveExecutionError
 from services.coinbase_readonly_adapter_v2 import CoinbaseReadonlyError
@@ -119,8 +120,7 @@ class EmergencyHaltReleaseRequest(BaseModel):
 def is_ops_admin(user: dict) -> bool:
     if DEBUG and not OPS_ADMIN_ENABLED:
         return True
-    email = str(user.get("email", "")).lower().strip()
-    return bool(OPS_ADMIN_ENABLED and email in OPS_ADMIN_EMAILS)
+    return bool(OPS_ADMIN_ENABLED and is_admin(user))
 
 
 async def require_ops_admin(current_user: dict = Depends(get_current_user)):

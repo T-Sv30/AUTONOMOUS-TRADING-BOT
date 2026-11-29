@@ -87,12 +87,16 @@ def sort_docs(docs: list[dict[str, Any]], sort: Any, direction: int = 1) -> list
 
 def apply_update(doc: dict[str, Any], update: dict[str, Any], *, inserted: bool = False) -> None:
     for op in update:
-        if op not in {"$set", "$inc", "$setOnInsert", "$unset"}:
+        if op not in {"$set", "$inc", "$setOnInsert", "$unset", "$addToSet"}:
             raise NotImplementedError(f"fakes.FakeCollection does not support update operator {op}")
     for key, value in update.get("$set", {}).items():
         doc[key] = value
     for key, value in update.get("$inc", {}).items():
         doc[key] = doc.get(key, 0) + value
+    for key, value in update.get("$addToSet", {}).items():
+        values = doc.setdefault(key, [])
+        if value not in values:
+            values.append(value)
     for key in update.get("$unset", {}):
         doc.pop(key, None)
     if inserted:
@@ -176,6 +180,8 @@ class FakeCollection:
 
     async def insert_one(self, doc: dict[str, Any]):
         stored = dict(doc)
+        if "_id" in stored and any(existing.get("_id") == stored["_id"] for existing in self.docs):
+            raise DuplicateKeyError(f"E11000 duplicate key error: _id {stored['_id']!r}")
         self._assert_unique(stored)
         self.docs.append(stored)
         return SimpleNamespace(inserted_id=len(self.docs))

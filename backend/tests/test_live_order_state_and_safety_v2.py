@@ -195,7 +195,6 @@ async def test_global_emergency_halt_blocks_a_different_user():
 @pytest.mark.asyncio
 async def test_only_ops_admins_create_global_halts_or_release_halts(monkeypatch):
     monkeypatch.setattr(api_routes_v3, "OPS_ADMIN_ENABLED", True)
-    monkeypatch.setattr(api_routes_v3, "OPS_ADMIN_EMAILS", set())
     email = f"halt-non-admin-{uuid.uuid4().hex}@example.com"
     user_id = None
     try:

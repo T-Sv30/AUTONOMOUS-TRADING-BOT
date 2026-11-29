@@ -185,3 +185,17 @@ async def test_cursor_skip_pages_after_sort():
         await db.items.insert_one({"n": n})
     rows = await db.items.find({}).sort("n", 1).skip(2).limit(2).to_list(None)
     assert [row["n"] for row in rows] == [2, 3]
+
+
+@pytest.mark.asyncio
+async def test_duplicate_id_insert_raises_and_add_to_set_is_idempotent():
+    db = FakeDB()
+    await db.flags.insert_one({"_id": "once", "n": 1})
+    with pytest.raises(DuplicateKeyError):
+        await db.flags.insert_one({"_id": "once", "n": 2})
+    assert len(db.flags.docs) == 1
+
+    await db.users.insert_one({"id": "u1"})
+    await db.users.update_one({"id": "u1"}, {"$addToSet": {"roles": "admin"}})
+    await db.users.update_one({"id": "u1"}, {"$addToSet": {"roles": "admin"}})
+    assert (await db.users.find_one({"id": "u1"}))["roles"] == ["admin"]

@@ -10,7 +10,9 @@ from pydantic import BaseModel, ConfigDict, EmailStr, Field
 from pymongo.errors import DuplicateKeyError
 
 from app_state import db, logger, pwd_context, security
-from runtime_config import JWT_EXPIRE_HOURS, JWT_SECRET
+from runtime_config import JWT_EXPIRE_HOURS, JWT_SECRET, OPS_ADMIN_EMAILS
+from services.admin_bootstrap_v2 import AdminBootstrapV2
+from services.authorization_v2 import public_user
 
 AUTH_FAILURE_WINDOW_MINUTES = 15
 AUTH_FAILURE_LIMIT = 8  # per (email, ip) pair: another IP cannot lock the owner out
@@ -128,6 +130,9 @@ async def signup(user_data: UserCreate, ip: str):
     user_dict["email"] = normalize_email(user_dict["email"])
     user_dict["created_at"] = user_dict["created_at"].isoformat()
     user_dict["token_version"] = 0
+    bootstrap = AdminBootstrapV2(db, OPS_ADMIN_EMAILS)
+    if await bootstrap.may_sign_up_without_invite(email) and await bootstrap.claim_first_admin(user.id):
+        user_dict["roles"] = ["admin"]
     try:
         await db.users.insert_one(user_dict)
     except DuplicateKeyError as exc:
@@ -146,7 +151,8 @@ async def signup(user_data: UserCreate, ip: str):
     await db.bot_configs.insert_one(config)
     await clear_auth_failures(email, ip)
 
-    return TokenResponse(access_token=token_for(user_dict), user={"id": user.id, "email": user.email})
+    user_dict = await bootstrap.apply_env_admin(user_dict)
+    return TokenResponse(access_token=token_for(user_dict), user=public_user(user_dict))
 
 
 async def login(credentials: UserLogin, ip: str):
@@ -158,7 +164,8 @@ async def login(credentials: UserLogin, ip: str):
         raise HTTPException(status_code=401, detail="Invalid credentials")
 
     await clear_auth_failures(email, ip)
-    return TokenResponse(access_token=token_for(user), user={"id": user["id"], "email": user["email"]})
+    user = await AdminBootstrapV2(db, OPS_ADMIN_EMAILS).apply_env_admin(user)
+    return TokenResponse(access_token=token_for(user), user=public_user(user))
 
 
 async def logout_all(user: dict[str, Any]) -> dict[str, Any]:

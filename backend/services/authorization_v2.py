@@ -15,7 +15,8 @@ class Scope(str, Enum):
 
 
 class Role(str, Enum):
-    USER = "user"
+    MEMBER = "member"
+    USER = "member"  # alias: documents stored before M2 say "user"
     TRADER = "trader"
     ADMIN = "admin"
 
@@ -28,7 +29,7 @@ DEFAULT_USER_SCOPES = {
 }
 
 ROLE_SCOPES = {
-    Role.USER.value: DEFAULT_USER_SCOPES,
+    Role.MEMBER.value: DEFAULT_USER_SCOPES,
     Role.TRADER.value: DEFAULT_USER_SCOPES | {Scope.TRADING_LIVE_EXECUTE.value},
     Role.ADMIN.value: {Scope.ADMIN_ALL.value},
 }
@@ -39,10 +40,12 @@ def normalize_values(values: Iterable[Any] | None) -> set[str]:
 
 
 def normalize_roles(user: dict[str, Any]) -> set[str]:
-    roles = normalize_values(user.get("roles"))
-    if not roles:
-        roles = {Role.USER.value}
-    return roles
+    roles = {Role.MEMBER.value if role == "user" else role for role in normalize_values(user.get("roles"))}
+    return roles or {Role.MEMBER.value}
+
+
+def is_admin(user: dict[str, Any]) -> bool:
+    return Role.ADMIN.value in normalize_roles(user)
 
 
 def explicit_scopes(user: dict[str, Any]) -> set[str]:
