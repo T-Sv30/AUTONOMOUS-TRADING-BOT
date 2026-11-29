@@ -126,6 +126,7 @@ class MongoIndexServiceV2:
             partialFilterExpression={"status": "active"},
             name="uniq_active_credential_per_exchange",
         )
+        await create(self.db.risk_settings_history, [("user_id", 1), ("at", -1)], name="risk_history_user_at")
         await create(self.db.auth_failures, [("email", 1), ("created_at", -1)], name="auth_failures_email_created")
         await drop(self.db.auth_failures, "auth_failures_ttl")
         await create(self.db.auth_failures, [("created_at_ts", 1)], expireAfterSeconds=3600, name="auth_failures_ttl_ts")

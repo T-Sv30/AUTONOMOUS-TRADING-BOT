@@ -1,6 +1,6 @@
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -141,14 +141,27 @@ async def get_bot_config(current_user: dict = Depends(get_current_user)):
 
 @api_router.post("/bot-config")
 async def update_bot_config(config_update: BotConfigUpdate, current_user: dict = Depends(get_current_user)):
+    user_id = current_user["id"]
     changes = config_update.model_dump(exclude_unset=True, exclude_none=True, exclude={"capital_floor"})
-    changes["updated_at"] = datetime.now(UTC).isoformat()
+    previous = await db.bot_configs.find_one({"user_id": user_id}, {"_id": 0}) or {}
+    # Only fields whose value differs are recorded; a field never stored before has "from": None.
+    recorded = {field: {"from": previous.get(field), "to": value} for field, value in changes.items() if previous.get(field) != value}
+    now = datetime.now(UTC).isoformat()
     await db.bot_configs.update_one(
-        {"user_id": current_user["id"]},
-        {"$set": changes, "$setOnInsert": {"is_active": False}},
+        {"user_id": user_id},
+        {"$set": {**changes, "updated_at": now}, "$setOnInsert": {"is_active": False}},
         upsert=True,
     )
-    return {"status": "success", "config": await db.bot_configs.find_one({"user_id": current_user["id"]}, {"_id": 0})}
+    if recorded:
+        # Written only after the config update succeeded.
+        await db.risk_settings_history.insert_one({"user_id": user_id, "changed_by": current_user["id"], "changes": recorded, "at": now})
+    return {"status": "success", "config": await db.bot_configs.find_one({"user_id": user_id}, {"_id": 0})}
+
+
+@api_router.get("/bot-config/history")
+async def get_bot_config_history(limit: int = Query(default=100, ge=1, le=500), current_user: dict = Depends(get_current_user)):
+    rows = await db.risk_settings_history.find({"user_id": current_user["id"]}, {"_id": 0}).sort("at", -1).to_list(limit)
+    return {"history": rows}
 
 
 @api_router.get("/market-analysis")
