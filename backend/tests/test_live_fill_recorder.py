@@ -45,7 +45,7 @@ def fill(trade_id="t-1", side="BUY", price=50000.0, base_units=0.001, fee=0.05, 
         "price": price,
         "base_units": base_units,
         "quote_cost": round(price * base_units, 8),
-        "fee_usd": fee,
+        "fee_amount": fee,
         "fee_currency": fee_currency,
         "filled_at": "2026-11-29T10:00:00+00:00",
     }

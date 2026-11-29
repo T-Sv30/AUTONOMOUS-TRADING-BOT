@@ -488,7 +488,7 @@ class LiveTradingServiceV2:
             price=price,
             base_units=units,
             quote_cost=quote_cost,
-            fee_usd=float(order.get("fee_usd") or 0.0),
+            fee_amount=float(order.get("fee_usd") or 0.0),
             fee_currency=str(order.get("fee_currency") or symbol_currencies(symbol)[1]),
             filled_at=str(order.get("filled_at") or raw.get("done_at") or self.utc_now()),
         )

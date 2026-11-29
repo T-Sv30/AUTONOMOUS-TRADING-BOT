@@ -12,7 +12,7 @@ class LiveLedgerError(RuntimeError):
 
 @dataclass(frozen=True)
 class ExchangeFill:
-    """One exchange trade. fee_usd is the fee amount as the exchange reports it, in fee_currency."""
+    """One exchange trade. fee_amount is the fee as the exchange reports it, in fee_currency (not converted to USD)."""
 
     exchange: str
     trade_id: str
@@ -23,7 +23,7 @@ class ExchangeFill:
     price: float
     base_units: float
     quote_cost: float
-    fee_usd: float
+    fee_amount: float
     fee_currency: str
     filled_at: str
 
@@ -63,16 +63,16 @@ class LiveFillRecorderV2:
         base, quote = symbol_currencies(fill.symbol)
         currency = fill.fee_currency.upper()
         if currency == quote:
-            return float(fill.fee_usd)
+            return float(fill.fee_amount)
         if currency == base:
-            return float(fill.fee_usd) * float(fill.price)
+            return float(fill.fee_amount) * float(fill.price)
         raise LiveLedgerError(f"fee currency {fill.fee_currency} of trade {fill.trade_id} cannot be converted to USD")
 
     @staticmethod
     def fee_in_base_units(fill: ExchangeFill) -> float:
         """Coins the exchange kept as the fee: a base-currency fee shrinks what a buy adds and grows what a sell removes."""
         base, _ = symbol_currencies(fill.symbol)
-        return float(fill.fee_usd) if fill.fee_currency.upper() == base else 0.0
+        return float(fill.fee_amount) if fill.fee_currency.upper() == base else 0.0
 
     @staticmethod
     def _validate(fill: ExchangeFill) -> None:
@@ -85,7 +85,7 @@ class LiveFillRecorderV2:
             raise LiveLedgerError("a live fill needs its exchange and trade id")
         if not (fill.base_units > 0 and fill.price > 0 and fill.quote_cost > 0):
             raise LiveLedgerError(f"trade {fill.trade_id} has a non-positive size, price or cost")
-        if fill.fee_usd < 0:
+        if fill.fee_amount < 0:
             raise LiveLedgerError(f"trade {fill.trade_id} has a negative fee")
 
     async def record(self, user_id: str, fill: ExchangeFill, live_order_id: str | None) -> list[dict[str, Any]] | None:

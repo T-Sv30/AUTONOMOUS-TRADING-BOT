@@ -92,7 +92,7 @@ These are the plan's own calls. The owner approved all 7 on 2026-11-29.
   - `exchange: str`, `trade_id: str`, `order_id: str | None`, `client_order_id: str | None`
   - `symbol: str`, `side: Literal["BUY", "SELL"]`
   - `price: float`, `base_units: float`, `quote_cost: float`
-  - `fee_usd: float`, `fee_currency: str`, `filled_at: str`
+  - `fee_amount: float` (the fee in `fee_currency`, not converted to USD), `fee_currency: str`, `filled_at: str`
 - Produces: `class LiveFillRecorderV2(db)`.
   - `async def record(user_id: str, fill: ExchangeFill, live_order_id: str | None) -> list[dict] | None` writes the ledger entries for one exchange trade into the live book. It returns None when that trade was already recorded.
   - A buy uses `record_buy_fill`, with `notional_usd=quote_cost` and `fee_usd`.
