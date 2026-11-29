@@ -181,6 +181,8 @@ async def test_fee_in_base_currency_is_converted_and_unknown_currency_raises():
     written = await recorder.record("user-1", fill("b1", price=50000.0, fee=0.000002, fee_currency="BTC"), live_order_id="live-1")
     fee_entry = next(entry for entry in written if entry["event_type"] == "FEE")
     assert fee_entry["fee_usd"] == 0.1
+    # The fee was taken out of the coins received: 0.001 bought, 0.000998 held, at the full 50 USD cost.
+    assert await recorder.live_position("user-1", "BTC-USD") == {"base_units": 0.000998, "cost_basis": 50.0, "avg_cost": round(50.0 / 0.000998, 8)}
 
     before = len(db.ledger_entries.docs)
     with pytest.raises(LiveLedgerError, match="fee currency"):
@@ -259,3 +261,56 @@ async def test_a_fill_the_ledger_cannot_book_halts_the_member(monkeypatch):
     blocked = await service.place_market_buy(USER, "BTC-USD", 10.0, approval_token=next_challenge["approval_token"])
     assert blocked["status"] == "pre_submit_blocked"
     assert len(exchange.posts) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_base_currency_fee_on_a_sell_removes_the_fee_units_too():
+    db = await indexed_db()
+    recorder = LiveFillRecorderV2(db)
+    await recorder.record("user-1", fill("b1", price=50000.0, fee=0.000002, fee_currency="BTC"), live_order_id="live-1")
+    before = len(db.ledger_entries.docs)
+
+    # 0.000997 sold plus a 0.000002 BTC fee is 0.000999, more than the 0.000998 held.
+    with pytest.raises(LiveLedgerError, match="sell exceeds live position"):
+        await recorder.record("user-1", fill("s0", side="SELL", price=60000.0, base_units=0.000997, fee=0.000002, fee_currency="BTC"), live_order_id="live-2")
+    assert len(db.ledger_entries.docs) == before
+
+    written = await recorder.record(
+        "user-1", fill("s1", side="SELL", price=60000.0, base_units=0.000996, fee=0.000002, fee_currency="BTC"), live_order_id="live-3"
+    )
+
+    assert await recorder.live_position("user-1", "BTC-USD") == {"base_units": 0.0, "cost_basis": 0.0, "avg_cost": 0.0}
+    pnl = next(entry for entry in written if entry["event_type"] == "REALIZED_PNL")
+    # The fee coins carry their share of the cost basis, so the fee is not subtracted a second time.
+    assert pnl["realized_pnl"] == round(59.76 - 50.0, 8)
+
+
+@pytest.mark.asyncio
+async def test_a_dust_sell_against_no_live_position_raises_a_ledger_error():
+    db = await indexed_db()
+    recorder = LiveFillRecorderV2(db)
+
+    with pytest.raises(LiveLedgerError, match="sell exceeds live position"):
+        await recorder.record("user-1", fill("s-dust", side="SELL", base_units=1e-13, quote_cost=0.01, fee=0.0), live_order_id="live-1")
+    assert live_entries(db) == []
+
+
+@pytest.mark.asyncio
+async def test_a_ledger_write_failure_during_a_live_buy_halts_the_member(monkeypatch):
+    exchange = FakeExchange(post_outcome=FakeResponse(200, FILLED_BUY))
+    fake_db, service = build_service(monkeypatch, exchange)
+
+    async def mongo_down(doc):
+        raise ConnectionError("ledger write failed")
+
+    fake_db.ledger_entries.insert_one = mongo_down
+
+    result = await place_buy(fake_db, service)
+
+    assert "raised" not in result, result
+    assert result["status"] == "filled"
+    assert result["live_ledger"]["status"] == "halted"
+    assert "ConnectionError" in result["live_ledger"]["error"]
+    assert [halt["reason"] for halt in active_user_halts(fake_db)] == [service.live_ledger_halt_reason(result["live_order_id"])]
+    assert any(alert["type"] == "live_ledger_error" and alert["severity"] == "critical" for alert in fake_db.alerts.docs)
+    assert any((audit.get("live_ledger") or {}).get("status") == "halted" for audit in fake_db.live_order_audits.docs)
