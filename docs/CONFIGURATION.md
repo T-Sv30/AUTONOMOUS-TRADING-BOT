@@ -132,6 +132,33 @@ Both default to empty. Keep the private key in a secret manager and never log it
 
 **`RUNTIME_ROLE=all` caveat.** The `all` role (the `.env.example` default) runs the API and the worker in one process, so that process holds the private key and the API can open stored keys. The "API seals, only the worker opens" separation exists only when you run split roles: `RUNTIME_ROLE=api` with the public key alone, and `RUNTIME_ROLE=worker` with the private key.
 
+## Secrets from files
+
+Each secret can come from an environment variable or from a file. Set `NAME_FILE` to a path and the settings loader reads the file at startup and uses its contents, with surrounding whitespace removed, as `NAME`. This works for `JWT_SECRET`, `MONGO_URL`, `CREDENTIALS_PUBLIC_KEY_B64`, `CREDENTIALS_PRIVATE_KEY_B64`, `COINBASE_EXCHANGE_API_KEY`, `COINBASE_EXCHANGE_API_SECRET`, `COINBASE_EXCHANGE_PASSPHRASE` and `LIVE_APPROVAL_TOKEN`.
+
+Startup fails when both `NAME` and `NAME_FILE` are set to different values, or when the file is missing or empty. The error names the variable and the path, never the contents.
+
+## Client IPs and rate limits
+
+The login throttle and the rate limiter key on the client's IP. Behind a reverse proxy the socket peer is the proxy, so set `TRUSTED_PROXY_IPS` to the proxy's addresses or CIDR ranges. Only then is `X-Forwarded-For` read, from the right, and the first hop that is not a trusted proxy is the client. With it unset, the header is ignored.
+
+After a deploy, call `GET /api/admin/client-ip` as an admin. `resolved` must be your own public IP. If it shows the proxy's address, add the `peer` value's range to `TRUSTED_PROXY_IPS`.
+
+| Rule | Route | Limit |
+| --- | --- | --- |
+| `exchange_key_connect` | `POST /api/exchange-keys` | 10 per member per hour |
+| `auth_refresh` | `POST /api/auth/refresh` | 120 per IP per 5 minutes |
+
+Login and signup keep their failure throttle: 8 failures per email and IP, or 30 per IP, in 15 minutes. Counts live in the `rate_limits` collection, so all API replicas share them.
+
+`/readyz?strict=true` fails with:
+- `rate_limiter` when the middleware is not in the running app.
+- `client_ip_resolution` when a request carrying `X-Forwarded-For` arrived from an untrusted peer in the last 15 minutes, which means a proxy is missing from `TRUSTED_PROXY_IPS`. The probe request counts, so run it through the public URL.
+
+## Refresh token reuse
+
+A refresh token presented again within 10 seconds of its use gets 401 and nothing else. That is a second tab or a lost response, so the user's other sessions are kept. Reuse after 10 seconds still revokes every session of the user.
+
 ## Indexes
 
 New collections in M2 rely on indexes: unique invite code hash and invite id, unique refresh-token hash, TTL expiry on invites and refresh tokens (`expires_at_ts`), and the partial unique index that allows one active exchange key per member and exchange. They are created only by the index bootstrap (`MongoIndexServiceV2.ensure_indexes`). In production `RUN_MONGO_INDEX_BOOTSTRAP` defaults to `False`, so run the bootstrap once after upgrading: either call `POST /api/ops/indexes/ensure` as an admin (it needs the `ops:indexes` scope, which `admin` has) and read the `errors` in its response, or start the API once with `RUN_MONGO_INDEX_BOOTSTRAP=True` and read the startup log. A failed index is reported there, not raised.
