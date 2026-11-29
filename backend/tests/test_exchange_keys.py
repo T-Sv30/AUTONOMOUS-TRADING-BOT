@@ -19,10 +19,10 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from pymongo.errors import AutoReconnect, DuplicateKeyError
 from auth_helpers import signup_member
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from pymongo.errors import AutoReconnect, DuplicateKeyError
 
 from api_exchange_key_routes_v2 import get_exchange_credential_service
 from app_factory import create_app
