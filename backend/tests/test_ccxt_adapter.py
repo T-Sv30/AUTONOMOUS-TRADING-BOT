@@ -217,6 +217,33 @@ async def test_timeout_before_send_is_unavailable_and_after_send_is_unknown_outc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("error_class", [ccxt.AuthenticationError, ccxt.PermissionDenied])
+@pytest.mark.parametrize("operation", ["create_order", "fetch_order"])
+async def test_auth_error_from_create_order_is_recognisable_as_an_auth_error(error_class, operation, caplog):
+    """Batch B gate I1: a key revoked mid-day fails at the order itself. The error stays an unknown outcome (halt and
+    resolve by lookup, never re-submitted) and is also an AdapterAuthError, so the caller can suspend the key."""
+    caplog.set_level(logging.DEBUG)
+    leaky = error_class(f'coinbase {{"error":"PERMISSION_DENIED","key":"{API_KEY}","secret":"{API_SECRET}"}}')
+    adapter, exchange, fixture = build("coinbase_market_buy", failures={operation: leaky})
+
+    with pytest.raises(AdapterUnknownOutcome) as raised:
+        await place(adapter, fixture)
+
+    assert isinstance(raised.value, AdapterAuthError)
+    assert not isinstance(raised.value, AdapterUnavailable)
+    assert raised.value.error_class == error_class.__name__
+    assert len(exchange.called("create_order")) == 1
+    assert_clean(raised.value)
+    assert API_SECRET not in caplog.text and API_KEY not in caplog.text
+
+    # Any other failure after the send stays a plain unknown outcome, never an auth error.
+    adapter, exchange, fixture = build("coinbase_market_buy", failures={operation: ccxt.RequestTimeout(API_SECRET)})
+    with pytest.raises(AdapterUnknownOutcome) as other:
+        await place(adapter, fixture)
+    assert not isinstance(other.value, AdapterAuthError)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("error_class", [ccxt.NetworkError, ccxt.ExchangeNotAvailable, ccxt.RateLimitExceeded, ccxt.RequestTimeout])
 async def test_network_errors_on_reads_map_to_unavailable(error_class):
     adapter, _, _ = build("coinbase_market_data", failures={"fetch_ticker": error_class(API_SECRET)})

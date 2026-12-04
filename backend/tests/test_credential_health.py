@@ -11,6 +11,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from fakes import FakeDB
 
+import services.credential_health_v2 as health_module
 from scripts.generate_credential_keys import generate
 from services.credential_health_v2 import (
     ADMIN_SUSPENDED_ALERT,
@@ -21,7 +22,7 @@ from services.credential_health_v2 import (
     UNAVAILABLE_MIN_SPAN_SECONDS,
     CredentialHealthV2,
 )
-from services.credential_loader_v2 import NoActiveCredential
+from services.credential_loader_v2 import CredentialLoaderV2, CredentialSuspended, NoActiveCredential
 from services.credential_vault_v2 import CredentialOpener, CredentialSealer
 from services.exchange_credential_service_v2 import ExchangeCredentialServiceV2
 from services.exchange_key_permissions_v2 import CoinbaseAdvancedKeyChecker, KrakenKeyChecker
@@ -419,9 +420,9 @@ async def test_check_record_contains_no_key_material(vault, caplog):
     assert "EAPI" not in everything and "key revoked" not in everything
     # The error is recorded by class name only.
     assert {c.get("error") for c in checks} >= {"KeyCheckUnavailable", "KeyRejected"}
-    # A suspended record keeps no sealed key; an active one is untouched.
+    # Batch B gate I2(a): a suspended record keeps its sealed key (status alone keeps it from being opened).
     for record in db.exchange_credentials.docs + cb.exchange_credentials.docs:
-        assert ("sealed" in record) == (record["status"] == "active")
+        assert record["sealed"]["wrapped_key"]
 
 
 async def test_suspended_credential_is_never_reactivated(vault):
@@ -434,6 +435,46 @@ async def test_suspended_credential_is_never_reactivated(vault):
         await service.check(snapshot, NOW + timedelta(hours=13))
     assert stored(db, "c1")["status"] == "suspended"
     assert await service.due(NOW + timedelta(days=2)) == []
+
+
+class CountingOpener:
+    """Wraps the worker's opener and counts every time a sealed key is opened."""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.opened = 0
+
+    def open(self, sealed):
+        self.opened += 1
+        return self.inner.open(sealed)
+
+
+@pytest.mark.parametrize("reply", [KRAKEN_REVOKED, KRAKEN_WITHDRAW])
+async def test_a_suspended_record_keeps_its_sealed_key_and_is_never_opened(vault, reply):
+    """Batch B gate I2(a): suspension keeps the ciphertext, so a false suspension can be undone by an operator.
+    Status "suspended" alone keeps the key from ever being opened again."""
+    sealer, opener = vault
+    db = await seeded(credential(sealer, "c1", "m1"))
+    sealed_before = dict(stored(db, "c1")["sealed"])
+    counting = CountingOpener(opener)
+    service = health(db, counting, kraken=Exchange(reply, KRAKEN_OK))
+
+    assert (await service.check(stored(db, "c1"), NOW)).suspended is True
+    record = stored(db, "c1")
+    assert record["status"] == "suspended"
+    assert record["sealed"] == sealed_before
+    assert counting.opened == 1  # the check itself
+
+    # Nothing opens it after the suspension: not the next check, the due sweep, the order path or the loader.
+    with pytest.raises(NoActiveCredential):
+        await service.check(dict(record), NOW + timedelta(hours=13))
+    assert await service.check_due(NOW + timedelta(days=2)) == []
+    await service.on_order_auth_error("m1", "kraken", NOW + timedelta(days=2))
+    with pytest.raises(CredentialSuspended):
+        await CredentialLoaderV2(db, counting, adapter_factory=lambda *args: pytest.fail("adapter built")).adapter_for("m1", "kraken")
+    assert counting.opened == 1
+    assert stored(db, "c1")["status"] == "suspended"
+    assert stored(db, "c1")["sealed"] == sealed_before
 
 
 async def test_check_opens_only_an_active_record_of_the_named_owner(vault):
@@ -506,3 +547,149 @@ async def test_indexes_cover_credential_checks():
     result = await MongoIndexServiceV2(db).ensure_indexes()
     names = set(result["created_or_verified"])
     assert {"credential_checks_credential_checked", "credential_checks_user_checked", "exchange_credentials_status_checked"} <= names
+
+
+# --- Batch B gate I2(b): the auth-finding breaker -------------------------------------------------------------
+
+MEMBERS = ["m1", "m2", "m3", "m4", "m5"]
+COINBASE_TRADE = {"body": fixture("coinbase_key_permissions_trade.json")}
+COINBASE_401 = {"status": 401, "body": {"message": "Unauthorized: " + COINBASE_KEY}}
+
+
+async def coinbase_members(sealer, members=MEMBERS):
+    records = [credential(sealer, f"c-{member}", member, exchange="coinbase_advanced") for member in members]
+    return await seeded(*records, bots=[{"user_id": member, "exchange": "coinbase_advanced", "is_active": True} for member in members])
+
+
+def breaker_alerts(db, user_id):
+    return [alert for alert in alerts_for(db, user_id) if alert["type"] == health_module.ADMIN_BREAKER_ALERT]
+
+
+async def test_mass_auth_refusal_across_members_does_not_suspend_everyone(vault, caplog):
+    """A worker clock two minutes slow, or a Coinbase-wide 401, refuses every key. Only the threshold is suspended;
+    the rest are held as unavailable and every admin gets one critical alert."""
+    sealer, opener = vault
+    caplog.set_level(logging.DEBUG)
+    db = await coinbase_members(sealer)
+    service = health(db, opener, coinbase=Exchange(COINBASE_401))
+
+    results = dict(await service.check_due(NOW))
+
+    threshold = health_module.BREAKER_MIN_MEMBERS
+    assert threshold == 3
+    assert [results[f"c-{m}"] for m in MEMBERS] == ["invalid"] * threshold + ["unavailable"] * (len(MEMBERS) - threshold)
+    for member in MEMBERS[:threshold]:
+        assert_suspended(db, f"c-{member}", "invalid")
+        assert bot(db, member)["is_active"] is False
+    for member in MEMBERS[threshold:]:
+        record = stored(db, f"c-{member}")
+        assert record["status"] == "active" and record["check_failures"] == 1 and record["sealed"]
+        assert bot(db, member)["is_active"] is True
+        assert [a["type"] for a in alerts_for(db, member)] == [MEMBER_UNAVAILABLE_ALERT]
+    held = [c for c in db.credential_checks.docs if c["outcome"] == "unavailable"]
+    assert [(c["credential_id"], c["error"]) for c in held] == [(f"c-{m}", "KeyRejected") for m in MEMBERS[threshold:]]
+
+    # One critical breaker alert per admin, naming the exchange and the count, never the suspended admin.
+    for admin in ("a1", "a2"):
+        [alert] = breaker_alerts(db, admin)
+        assert alert["severity"] == "critical"
+        assert alert["context"]["exchange"] == "coinbase_advanced"
+        assert alert["context"]["suspended_members"] == threshold
+        assert "coinbase_advanced" in alert["message"] and str(threshold) in alert["message"]
+    assert alerts_for(db, "a3") == []
+
+    # The next sweep inside the window holds them again; the admin alert is deduplicated, not repeated.
+    later = dict(await service.check_due(NOW + timedelta(minutes=5)))
+    assert later == {f"c-{m}": "unavailable" for m in MEMBERS[threshold:]}
+    for admin in ("a1", "a2"):
+        assert len(breaker_alerts(db, admin)) == 1
+    assert [stored(db, f"c-{m}")["status"] for m in MEMBERS] == ["suspended"] * threshold + ["active"] * (len(MEMBERS) - threshold)
+
+    everything = json.dumps([db.credential_checks.docs, db.alerts.docs], default=str) + " ".join(str(r.__dict__) for r in caplog.records)
+    for secret in ALL_SECRET_TEXT:
+        assert secret not in everything
+    assert "Unauthorized" not in everything
+
+
+async def test_a_single_members_401_still_suspends_at_once(vault):
+    sealer, opener = vault
+    db = await coinbase_members(sealer)
+    fine = health(db, opener, coinbase=Exchange(COINBASE_TRADE))
+    for member in MEMBERS[:4]:
+        assert (await fine.check(stored(db, f"c-{member}"), NOW)).outcome == "ok"
+
+    result = await health(db, opener, coinbase=Exchange(COINBASE_401)).check(stored(db, "c-m5"), NOW + timedelta(minutes=1))
+
+    assert result.outcome == "invalid" and result.suspended is True
+    assert_suspended(db, "c-m5", "invalid")
+    assert bot(db, "m5")["is_active"] is False
+    assert_critical_to_member_and_admins(db, "m5")
+    assert breaker_alerts(db, "a1") == []
+
+
+async def test_the_breaker_needs_half_of_the_checked_keys_refused(vault):
+    """Three refusals among ten keys checked in the window is not a common-mode fault: a fourth refusal suspends."""
+    sealer, opener = vault
+    members = [f"m{i}" for i in range(1, 12)]
+    db = await coinbase_members(sealer, members)
+    fine = health(db, opener, coinbase=Exchange(COINBASE_TRADE))
+    for member in members[:7]:
+        assert (await fine.check(stored(db, f"c-{member}"), NOW)).outcome == "ok"
+    refused = health(db, opener, coinbase=Exchange(COINBASE_401))
+    outcomes = [(await refused.check(stored(db, f"c-{m}"), NOW + timedelta(minutes=1))).outcome for m in members[7:]]
+    # The fourth refusal comes with 3 of 10 checked keys refused: under half, so it still suspends.
+    assert outcomes == ["invalid"] * 4
+    assert breaker_alerts(db, "a1") == []
+
+
+async def test_refusals_older_than_the_window_do_not_count(vault):
+    sealer, opener = vault
+    db = await coinbase_members(sealer)
+    service = health(db, opener, coinbase=Exchange(COINBASE_401))
+    for member in MEMBERS[:3]:
+        assert (await service.check(stored(db, f"c-{member}"), NOW)).outcome == "invalid"
+    later = NOW + timedelta(seconds=health_module.BREAKER_WINDOW_SECONDS + 60)
+    assert health_module.BREAKER_WINDOW_SECONDS == 600
+    assert (await service.check(stored(db, "c-m4"), later)).outcome == "invalid"
+
+
+async def test_can_withdraw_on_many_members_still_suspends_them_all(vault):
+    sealer, opener = vault
+    db = await coinbase_members(sealer)
+    service = health(db, opener, coinbase=Exchange({"body": fixture("coinbase_key_permissions_transfer.json")}))
+    results = dict(await service.check_due(NOW))
+    assert results == {f"c-{m}": "can_withdraw" for m in MEMBERS}
+    for member in MEMBERS:
+        assert_suspended(db, f"c-{member}", "can_withdraw")
+        assert bot(db, member)["is_active"] is False
+    # And can_withdraw is never downgraded even after auth refusals tripped the breaker.
+    more = await coinbase_members(sealer, ["m1", "m2", "m3", "m4"])
+    await health(more, opener, coinbase=Exchange(COINBASE_401)).check_due(NOW)
+    assert stored(more, "c-m4")["status"] == "active"
+    more.exchange_credentials.docs.append(credential(sealer, "c-m5", "m5", exchange="coinbase_advanced"))
+    more.bot_configs.docs.append({"user_id": "m5", "exchange": "coinbase_advanced", "is_active": True})
+    transfer = health(more, opener, coinbase=Exchange({"body": fixture("coinbase_key_permissions_transfer.json")}))
+    assert (await transfer.check(stored(more, "c-m5"), NOW + timedelta(minutes=1))).outcome == "can_withdraw"
+    assert stored(more, "c-m5")["status"] == "suspended"
+    assert bot(more, "m5")["is_active"] is False
+
+
+async def test_the_breaker_also_holds_order_path_auth_errors(vault):
+    sealer, opener = vault
+    db = await coinbase_members(sealer)
+    service = health(db, opener, coinbase=Exchange(COINBASE_401))
+    for member in MEMBERS[:3]:
+        await service.on_order_auth_error(member, "coinbase_advanced", NOW)
+    assert [stored(db, f"c-{m}")["status"] for m in MEMBERS[:3]] == ["suspended"] * 3
+
+    await service.on_order_auth_error("m4", "coinbase_advanced", NOW + timedelta(minutes=1))
+    record = stored(db, "c-m4")
+    assert record["status"] == "active" and record["check_failures"] == 1 and record["sealed"]
+    last = db.credential_checks.docs[-1]
+    assert (last["credential_id"], last["outcome"], last["source"], last["error"]) == ("c-m4", "unavailable", "order", "AdapterAuthError")
+    assert len(breaker_alerts(db, "a1")) == 1
+
+    # Another exchange is not affected by Coinbase's breaker.
+    db.exchange_credentials.docs.append(credential(sealer, "k-m1", "m1"))
+    await service.on_order_auth_error("m1", "kraken", NOW + timedelta(minutes=1))
+    assert stored(db, "k-m1")["status"] == "suspended"
