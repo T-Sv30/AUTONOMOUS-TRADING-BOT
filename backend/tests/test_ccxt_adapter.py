@@ -131,7 +131,7 @@ async def test_market_buy_maps_to_filled_order_result_with_fills(fixture_name):
     result = await place(adapter, fixture)
 
     assert exchange.ccxt_id == fixture["ccxt_exchange_id"]
-    assert exchange.config == {"apiKey": API_KEY, "secret": API_SECRET, "enableRateLimit": True}
+    assert exchange.config == {"apiKey": API_KEY, "secret": API_SECRET, "enableRateLimit": True, "timeout": 10000}
     assert isinstance(result, OrderResult)
     assert result.status == "filled"
     assert result.order_id == expected["order_id"]
