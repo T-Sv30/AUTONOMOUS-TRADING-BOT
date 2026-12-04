@@ -1,0 +1,131 @@
+{
+  "_about": "Unified responses of ccxt 4.5.95 methods for ccxt exchange 'coinbase', replayed by tests/test_ccxt_adapter.py through a fake exchange object. Shaped from the response examples and parse_order / parse_trade code in ccxt/async_support/coinbase.py of ccxt 4.5.95; ids, amounts and times are made up. No live exchange was called.",
+  "ccxt_version": "4.5.95",
+  "ccxt_exchange_id": "coinbase",
+  "adapter_exchange_id": "coinbase_advanced",
+  "client_order_id_field": "client_order_id",
+  "client_order_id_field_source": "ccxt 4.5.95 coinbase.create_order builds request['client_order_id'] (Advanced Trade POST /api/v3/brokerage/orders) and sends extend(request, params), so params['client_order_id'] replaces the id ccxt would generate; parse_order reads it back from client_order_id as clientOrderId. Lookup: fetch_orders lists recent orders (GET /orders/historical/batch), filtered on clientOrderId by the adapter.",
+  "request": {
+    "symbol": "BTC-USD",
+    "side": "SELL",
+    "base_units": 0.002,
+    "client_order_id": "m3-coinbase-sell-2"
+  },
+  "expected": {
+    "order_id": "1a2b3c4d-0002-4c6e-9f00-00000000b002",
+    "status": "partially_filled",
+    "filled_base": 0.0008,
+    "average_price": 51000.0,
+    "trade_ids": [
+      "7e1f0c2a-3333-4a3b-8c00-0000000000a3"
+    ]
+  },
+  "responses": {
+    "load_markets": {
+      "BTC/USD": {
+        "id": "BTC-USD",
+        "symbol": "BTC/USD",
+        "base": "BTC",
+        "quote": "USD",
+        "spot": true
+      }
+    },
+    "create_order": {
+      "id": "1a2b3c4d-0002-4c6e-9f00-00000000b002",
+      "clientOrderId": "m3-coinbase-sell-2",
+      "symbol": "BTC/USD",
+      "type": "market",
+      "side": "sell",
+      "status": null,
+      "amount": null,
+      "filled": null,
+      "average": null,
+      "fee": null,
+      "trades": [],
+      "info": {
+        "success": true,
+        "success_response": {
+          "order_id": "1a2b3c4d-0002-4c6e-9f00-00000000b002",
+          "product_id": "BTC-USD",
+          "side": "SELL",
+          "client_order_id": "m3-coinbase-sell-2"
+        },
+        "order_configuration": {
+          "market_market_ioc": {
+            "base_size": "0.002"
+          }
+        }
+      }
+    },
+    "fetch_order": {
+      "id": "1a2b3c4d-0002-4c6e-9f00-00000000b002",
+      "clientOrderId": "m3-coinbase-sell-2",
+      "symbol": "BTC/USD",
+      "type": "market",
+      "side": "sell",
+      "status": "open",
+      "amount": 0.002,
+      "filled": 0.0008,
+      "remaining": null,
+      "average": 51000.0,
+      "cost": 40.8,
+      "fee": {
+        "cost": 0.2448,
+        "currency": "USD"
+      },
+      "trades": [],
+      "timestamp": 1796364000050,
+      "datetime": "2026-12-04T06:00:00.050Z",
+      "info": {
+        "order_id": "1a2b3c4d-0002-4c6e-9f00-00000000b002",
+        "client_order_id": "m3-coinbase-sell-2",
+        "product_id": "BTC-USD",
+        "side": "SELL",
+        "status": "OPEN",
+        "order_type": "MARKET",
+        "time_in_force": "IMMEDIATE_OR_CANCEL",
+        "order_configuration": {
+          "market_market_ioc": {
+            "base_size": "0.002"
+          }
+        },
+        "filled_size": "0.0008",
+        "average_filled_price": "51000.0",
+        "total_fees": "0.2448",
+        "created_time": "2026-12-04T06:00:00.050Z",
+        "product_type": "SPOT"
+      }
+    },
+    "fetch_my_trades": [
+      {
+        "id": "7e1f0c2a-3333-4a3b-8c00-0000000000a3",
+        "order": "1a2b3c4d-0002-4c6e-9f00-00000000b002",
+        "symbol": "BTC/USD",
+        "type": "market",
+        "side": "sell",
+        "takerOrMaker": "taker",
+        "price": 51000.0,
+        "amount": 0.0008,
+        "cost": 40.8,
+        "fee": {
+          "cost": 0.2448,
+          "currency": "USD"
+        },
+        "timestamp": 1796364000120,
+        "datetime": "2026-12-04T06:05:00.300Z",
+        "info": {
+          "trade_id": "7e1f0c2a-3333-4a3b-8c00-0000000000a3",
+          "order_id": "1a2b3c4d-0002-4c6e-9f00-00000000b002",
+          "trade_time": "2026-12-04T06:05:00.300Z",
+          "trade_type": "FILL",
+          "price": "51000.0",
+          "size": "0.0008",
+          "commission": "0.2448",
+          "product_id": "BTC-USD",
+          "side": "SELL",
+          "size_in_quote": false
+        }
+      }
+    ]
+  }
+}

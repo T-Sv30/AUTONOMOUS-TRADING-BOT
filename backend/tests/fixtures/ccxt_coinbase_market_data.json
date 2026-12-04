@@ -1,0 +1,114 @@
+{
+  "_about": "Unified responses of ccxt 4.5.95 methods for ccxt exchange 'coinbase', replayed by tests/test_ccxt_adapter.py through a fake exchange object. Shaped from the response examples and parse_order / parse_trade code in ccxt/async_support/coinbase.py of ccxt 4.5.95; ids, amounts and times are made up. No live exchange was called.",
+  "ccxt_version": "4.5.95",
+  "ccxt_exchange_id": "coinbase",
+  "adapter_exchange_id": "coinbase_advanced",
+  "responses": {
+    "fetch_ticker": {
+      "symbol": "BTC/USD",
+      "timestamp": 1796364000000,
+      "datetime": "2026-12-04T06:00:00.000Z",
+      "bid": 49995.5,
+      "ask": 50004.5,
+      "last": 50001.0,
+      "info": {
+        "best_bid": "49995.5",
+        "best_ask": "50004.5"
+      }
+    },
+    "fetch_ohlcv": [
+      [
+        1796363940000,
+        49990.0,
+        50010.0,
+        49980.0,
+        50000.0,
+        1.25
+      ],
+      [
+        1796364000000,
+        50000.0,
+        50020.0,
+        49995.0,
+        50001.0,
+        0.75
+      ]
+    ],
+    "fetch_balance": {
+      "info": {},
+      "BTC": {
+        "free": 0.01,
+        "used": 0.0,
+        "total": 0.01
+      },
+      "USD": {
+        "free": 120.5,
+        "used": 4.5,
+        "total": 125.0
+      },
+      "free": {
+        "BTC": 0.01,
+        "USD": 120.5,
+        "ETH": null
+      },
+      "used": {
+        "BTC": 0.0,
+        "USD": 4.5,
+        "ETH": null
+      },
+      "total": {
+        "BTC": 0.01,
+        "USD": 125.0,
+        "ETH": null
+      }
+    },
+    "fetch_open_orders": [
+      {
+        "id": "1a2b3c4d-0009-4c6e-9f00-00000000b009",
+        "clientOrderId": "m3-coinbase-open-9",
+        "symbol": "BTC/USD",
+        "type": "market",
+        "side": "sell",
+        "status": "open",
+        "amount": 0.002,
+        "filled": 0.0,
+        "remaining": null,
+        "average": 0.0,
+        "cost": 0.0,
+        "fee": {
+          "cost": 0.0,
+          "currency": "USD"
+        },
+        "trades": [],
+        "timestamp": 1796364000050,
+        "datetime": "2026-12-04T06:00:00.050Z",
+        "info": {
+          "order_id": "1a2b3c4d-0009-4c6e-9f00-00000000b009",
+          "client_order_id": "m3-coinbase-open-9",
+          "product_id": "BTC-USD",
+          "side": "SELL",
+          "status": "OPEN",
+          "order_type": "MARKET",
+          "time_in_force": "IMMEDIATE_OR_CANCEL",
+          "order_configuration": {
+            "market_market_ioc": {
+              "base_size": "0.002"
+            }
+          },
+          "filled_size": "0.0",
+          "average_filled_price": "0.0",
+          "total_fees": "0.0",
+          "created_time": "2026-12-04T06:00:00.050Z",
+          "product_type": "SPOT"
+        }
+      }
+    ],
+    "cancel_order": {
+      "id": "1a2b3c4d-0009-4c6e-9f00-00000000b009",
+      "status": "canceled",
+      "info": {
+        "success": true
+      }
+    }
+  }
+}
