@@ -80,6 +80,9 @@ class BotManager:
         self._blocked_until: dict[str, datetime] = {}
         # Members whose start is in progress: their ownership is held and renewed while their keys are checked.
         self._starting: set[str] = set()
+        # The main loop's last outcome; the keepalive reports it and never overwrites an error with "running".
+        self._loop_status = "running"
+        self._loop_error: str | None = None
 
     @property
     def market(self) -> MarketDataService:
@@ -94,55 +97,73 @@ class BotManager:
         self.stopping = False
         logger.info("Bot Manager started")
         await self.heartbeat.mark_lifecycle(role="worker", status="starting", active_bots=[])
+        self._loop_status, self._loop_error = "running", None
         keepalive = asyncio.create_task(self.keepalive(), name="bot-manager-keepalive")
+        # Whatever ends this loop (a stop, a cancellation, or its own error handler failing), the keepalive goes with
+        # it: a dead loop must never leave leases renewed and the worker reported as running.
+        try:
+            while self.running:
+                try:
+                    active_user_ids = list(self.active_bots.keys())
+                    await self.heartbeat.renew_active_ownerships(self.held_ownerships())
+                    await self.heartbeat.beat(role="worker", status=self._loop_status, active_bots=active_user_ids, metadata=self._status_metadata())
 
-        while self.running:
+                    active_configs = await self.db.bot_configs.find({"is_active": True}, {"_id": 0}).to_list(MAX_ACTIVE_BOTS + 1)
+                    over_capacity = len(active_configs) > MAX_ACTIVE_BOTS
+                    if over_capacity:
+                        await self.report_capacity_exceeded()
+
+                    suspended = await self.suspended_user_ids([config["user_id"] for config in active_configs] + list(self.active_bots.keys()))
+
+                    # Over capacity, no new bot starts this cycle; running bots keep running.
+                    for config in [] if over_capacity else active_configs:
+                        if config["user_id"] in suspended:
+                            continue
+                        user_id = config["user_id"]
+                        if self.start_blocked(user_id):
+                            continue
+                        if user_id not in self.active_bots or self.active_bots[user_id].done():
+                            await self.acquire_and_start(user_id)
+
+                    for user_id in list(self.active_bots.keys()):
+                        config = await self.db.bot_configs.find_one({"user_id": user_id})
+                        if not config or not config.get("is_active") or user_id in suspended:
+                            logger.info("Stopping bot for user %s", user_id)
+                            await self.stop_bot(user_id, reason="config_inactive")
+
+                    # Only a full cycle clears an error: until then every beat, the keepalive's included, says "error".
+                    self._loop_status, self._loop_error = "running", None
+                    await asyncio.sleep(self.POLL_SECONDS)
+
+                except asyncio.CancelledError:
+                    logger.info("Bot manager received cancellation")
+                    break
+                except Exception as exc:
+                    logger.error("Bot manager error: %s", exc.__class__.__name__)
+                    self._loop_status, self._loop_error = "error", exc.__class__.__name__
+                    await self.heartbeat.beat(
+                        role="worker", status="error", active_bots=list(self.active_bots.keys()), metadata={"error": exc.__class__.__name__}
+                    )
+                    await asyncio.sleep(self.POLL_SECONDS)
+        finally:
             try:
-                active_user_ids = list(self.active_bots.keys())
-                await self.heartbeat.renew_active_ownerships(self.held_ownerships())
-                await self.heartbeat.beat(role="worker", status="running", active_bots=active_user_ids)
+                await self._stop_keepalive(keepalive)
+            finally:
+                await self.stop_manager()
 
-                active_configs = await self.db.bot_configs.find({"is_active": True}, {"_id": 0}).to_list(MAX_ACTIVE_BOTS + 1)
-                over_capacity = len(active_configs) > MAX_ACTIVE_BOTS
-                if over_capacity:
-                    await self.report_capacity_exceeded()
-
-                suspended = await self.suspended_user_ids([config["user_id"] for config in active_configs] + list(self.active_bots.keys()))
-
-                # Over capacity, no new bot starts this cycle; running bots keep running.
-                for config in [] if over_capacity else active_configs:
-                    if config["user_id"] in suspended:
-                        continue
-                    user_id = config["user_id"]
-                    if self.start_blocked(user_id):
-                        continue
-                    if user_id not in self.active_bots or self.active_bots[user_id].done():
-                        await self.acquire_and_start(user_id)
-
-                for user_id in list(self.active_bots.keys()):
-                    config = await self.db.bot_configs.find_one({"user_id": user_id})
-                    if not config or not config.get("is_active") or user_id in suspended:
-                        logger.info("Stopping bot for user %s", user_id)
-                        await self.stop_bot(user_id, reason="config_inactive")
-
-                await asyncio.sleep(self.POLL_SECONDS)
-
-            except asyncio.CancelledError:
-                logger.info("Bot manager received cancellation")
-                break
-            except Exception as exc:
-                logger.error("Bot manager error: %s", exc.__class__.__name__)
-                await self.heartbeat.beat(
-                    role="worker", status="error", active_bots=list(self.active_bots.keys()), metadata={"error": exc.__class__.__name__}
-                )
-                await asyncio.sleep(self.POLL_SECONDS)
-
+    @staticmethod
+    async def _stop_keepalive(keepalive: asyncio.Task) -> None:
+        """Cancel and await the keepalive. Swallows only its own cancellation, never one aimed at this task."""
         keepalive.cancel()
         try:
             await keepalive
         except asyncio.CancelledError:
-            pass
-        await self.stop_manager()
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                raise
+
+    def _status_metadata(self) -> dict[str, str] | None:
+        return {"error": self._loop_error} if self._loop_error else None
 
     def held_ownerships(self) -> list[str]:
         """Every bot ownership this manager holds: running bots and starts in progress."""
@@ -156,7 +177,9 @@ class BotManager:
                 break
             try:
                 await self.heartbeat.renew_active_ownerships(self.held_ownerships())
-                await self.heartbeat.beat(role="worker", status="running", active_bots=list(self.active_bots.keys()))
+                await self.heartbeat.beat(
+                    role="worker", status=self._loop_status, active_bots=list(self.active_bots.keys()), metadata=self._status_metadata()
+                )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # class name only; the next tick tries again
