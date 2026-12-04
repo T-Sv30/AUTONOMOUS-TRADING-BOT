@@ -24,7 +24,7 @@ from services.exchange_adapter_v2 import (
     Ticker,
 )
 from services.live_fill_recorder_v2 import ExchangeFill as RecorderExchangeFill
-from services.live_fill_recorder_v2 import LiveFillRecorderV2
+from services.live_fill_recorder_v2 import LiveFillRecorderV2, LiveLedgerError
 from services.paper_execution_adapter_v2 import PaperExecutionAdapterV2, PaperExecutionConfig
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -291,12 +291,40 @@ async def test_lookup_by_client_order_id_finds_the_order(fixture_name):
     assert (found.order_id, found.status, found.client_order_id) == (fixture["expected"]["order_id"], "filled", client_order_id)
     assert [fill.trade_id for fill in found.fills] == fixture["expected"]["trade_ids"]
     assert exchange.called("create_order") == []
+    # Task 7 carry-over 2: the trade read starts at the order's own time, not at one default page of recent trades.
+    listed = [order for key in ("fetch_orders", "fetch_open_orders", "fetch_closed_orders") for order in fixture["responses"].get(key, [])]
+    order_time = next(order["timestamp"] for order in listed if order["clientOrderId"] == client_order_id)
+    assert order_time is not None
+    assert exchange.called("fetch_my_trades")[-1][1] == order_time
     if fixture_name.startswith("kraken"):
-        # Kraken filters on cl_ord_id server-side across open and closed orders: a miss is a real "never placed".
-        missing = await adapter.fetch_order_by_client_id("never-sent", "BTC-USD")
-        assert missing is None
         assert exchange.called("fetch_closed_orders")[0][3] == {"cl_ord_id": client_order_id}
         assert exchange.called("fetch_open_orders")[0][3] == {"cl_ord_id": client_order_id}
+        # Kraken filters on cl_ord_id server-side across open and closed orders: an empty answer is a real "never placed".
+        exchange.responses["fetch_open_orders"] = []
+        exchange.responses["fetch_closed_orders"] = []
+        missing = await adapter.fetch_order_by_client_id("never-sent", "BTC-USD")
+        assert missing is None
+
+
+@pytest.mark.asyncio
+async def test_a_kraken_lookup_whose_server_filter_was_not_applied_is_inconclusive_not_none():
+    """Task 7 carry-over 3: Kraken listing an order under another client order id means its cl_ord_id filter was not
+    applied, so a miss proves nothing: that is inconclusive (AdapterUnavailable), never None."""
+    adapter, exchange, fixture = build("kraken_market_buy")
+
+    with pytest.raises(AdapterUnavailable) as raised:
+        await adapter.fetch_order_by_client_id("never-sent", "BTC-USD")
+    assert "client_order_id lookup inconclusive" in str(raised.value)
+    assert_clean(raised.value)
+
+    # Also when the requested order is listed among others: the list is not the filtered one.
+    client_order_id = fixture["request"]["client_order_id"]
+    listed = [*exchange.responses["fetch_open_orders"], *exchange.responses["fetch_closed_orders"]]
+    stranger = {**copy.deepcopy(listed[0]), "id": "OTHER-ORDER-1", "clientOrderId": "someone-elses-order"}
+    exchange.responses["fetch_closed_orders"] = [*exchange.responses["fetch_closed_orders"], stranger]
+    with pytest.raises(AdapterUnavailable):
+        await adapter.fetch_order_by_client_id(client_order_id, "BTC-USD")
+    assert exchange.called("create_order") == []
 
 
 @pytest.mark.asyncio
@@ -319,7 +347,7 @@ async def test_the_same_trade_from_the_order_and_from_fetch_fills_books_once(fix
     adapter, _, fixture = build(fixture_name)
     result = await place(adapter, fixture)
 
-    fetched = await adapter.fetch_fills(result.order_id, "BTC-USD")
+    fetched = await adapter.fetch_fills(result.order_id, "BTC-USD", client_order_id=fixture["request"]["client_order_id"])
 
     assert [fill.trade_id for fill in fetched] == [fill.trade_id for fill in result.fills]
     db = await indexed_db()
@@ -328,6 +356,90 @@ async def test_the_same_trade_from_the_order_and_from_fetch_fills_books_once(fix
         await recorder.record("user-1", fill, live_order_id="live-1")
     assert len(live_entries(db)) == 2 * len(result.fills)  # BUY_FILL and FEE per trade, once
     assert {entry["trade_id"] for entry in live_entries(db)} == set(fixture["expected"]["trade_ids"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fixture_name", BUYS)
+async def test_fetch_fills_carry_the_client_order_id_so_a_synthetic_booking_refuses_them(fixture_name):
+    """Task 7 carry-over 1: an order booked under a synthetic client_order: id refuses the same order's real trades
+    from fetch_fills, instead of booking its fill twice."""
+    adapter, exchange, fixture = build(fixture_name)
+    client_order_id = fixture["request"]["client_order_id"]
+
+    fetched = await adapter.fetch_fills(fixture["expected"]["order_id"], "BTC-USD", client_order_id=client_order_id)
+
+    assert [fill.trade_id for fill in fetched] == fixture["expected"]["trade_ids"]
+    assert {fill.client_order_id for fill in fetched} == {client_order_id}
+    db = await indexed_db()
+    recorder = LiveFillRecorderV2(db)
+    units = sum(fill.base_units for fill in fetched)
+    cost = sum(fill.quote_cost for fill in fetched)
+    synthetic = ExchangeFill(
+        exchange=adapter.adapter_name,
+        trade_id=f"client_order:{client_order_id}",
+        order_id=None,
+        client_order_id=client_order_id,
+        symbol="BTC-USD",
+        side="BUY",
+        price=cost / units,
+        base_units=units,
+        quote_cost=cost,
+        fee_amount=0.0,
+        fee_currency="USD",
+        filled_at="2026-12-04T06:00:01+00:00",
+    )
+    await recorder.record("user-1", synthetic, live_order_id="live-1")
+
+    for fill in fetched:
+        with pytest.raises(LiveLedgerError):
+            await recorder.record("user-1", fill, live_order_id="live-1")
+    assert {entry["trade_id"] for entry in live_entries(db)} == {synthetic.trade_id}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fixture_name", BUYS)
+async def test_fetch_fills_reads_trades_from_the_order_time_or_a_given_bound(fixture_name):
+    """Task 7 carry-over 2: fetch_fills passes a since bound, the order's own time unless the caller gives one."""
+    adapter, exchange, fixture = build(fixture_name)
+    client_order_id = fixture["request"]["client_order_id"]
+    order_id = fixture["expected"]["order_id"]
+
+    await adapter.fetch_fills(order_id, "BTC-USD", client_order_id=client_order_id)
+    assert exchange.called("fetch_my_trades")[-1][1] == fixture["responses"]["fetch_order"]["timestamp"]
+
+    await adapter.fetch_fills(order_id, "BTC-USD", client_order_id=client_order_id, since_ms=1796363000000)
+    assert exchange.called("fetch_my_trades")[-1][1] == 1796363000000
+
+    with pytest.raises(ValueError):
+        await adapter.fetch_fills(order_id, "BTC-USD", client_order_id="")
+    assert exchange.called("create_order") == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("side", ["short", "", None, "BUYSELL"])
+async def test_a_trade_with_an_invalid_side_is_a_typed_adapter_error(side):
+    """Task 7 carry-over 4: a trade whose side is not buy or sell is refused by the adapter as a malformed trade,
+    not booked and halted on later by the ledger."""
+    adapter, exchange, fixture = build("kraken_market_buy")
+    exchange.responses["fetch_my_trades"][0]["side"] = side
+
+    with pytest.raises(AdapterError) as raised:
+        await adapter.fetch_fills(fixture["expected"]["order_id"], "BTC-USD", client_order_id=fixture["request"]["client_order_id"])
+
+    assert "malformed trade" in str(raised.value)
+    assert_clean(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_a_lookup_whose_fills_do_not_add_up_is_a_typed_incomplete_error():
+    """Task 7: the resolver tells fills that fall short (book nothing, alert admins) from a failed lookup."""
+    from services.exchange_adapter_v2 import AdapterFillsIncomplete
+
+    adapter, exchange, fixture = build("kraken_market_buy")
+    exchange.responses["fetch_my_trades"] = exchange.responses["fetch_my_trades"][:1]
+
+    with pytest.raises(AdapterFillsIncomplete):
+        await adapter.fetch_order_by_client_id(fixture["request"]["client_order_id"], "BTC-USD")
 
 
 @pytest.mark.asyncio
@@ -433,7 +545,7 @@ async def test_paper_adapter_satisfies_the_protocol():
     assert fill.base_units == result.filled_base
     assert await paper.fetch_order_by_client_id("paper-buy-1", "BTC-USD") == result
     assert await paper.fetch_order_by_client_id("unknown", "BTC-USD") is None
-    assert await paper.fetch_fills(result.order_id, "BTC-USD") == [fill]
+    assert await paper.fetch_fills(result.order_id, "BTC-USD", client_order_id="paper-buy-1") == [fill]
     assert await paper.fetch_open_orders() == []
     assert await paper.fetch_balances() == {}
     ticker = await paper.fetch_ticker("BTC-USD")
