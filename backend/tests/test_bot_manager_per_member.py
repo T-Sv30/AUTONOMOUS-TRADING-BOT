@@ -399,7 +399,8 @@ class SlowChecker(RecordingChecker):
         return await super().check(api_key, api_secret)
 
 
-async def run_manager_until(manager, condition, limit_seconds=10):
+async def run_manager_until(manager, condition, limit_seconds=10) -> set[str]:
+    """Run the manager loop until condition() holds; return the running bots at that moment (shutdown stops them all)."""
     task = asyncio.create_task(manager.start_manager())
     try:
         deadline = time.monotonic() + limit_seconds
@@ -407,6 +408,7 @@ async def run_manager_until(manager, condition, limit_seconds=10):
             assert time.monotonic() < deadline, "condition not reached"
             assert not task.done(), "the manager loop ended early"
             await asyncio.sleep(0.01)
+        return set(manager.active_bots)
     finally:
         manager.running = False
         await asyncio.wait_for(task, timeout=limit_seconds)
@@ -462,9 +464,9 @@ async def test_a_failure_while_refusing_or_building_one_start_never_stops_anothe
         return IdleEngine(database, **kwargs)
 
     manager.engine_factory = engine_factory
-    await run_manager_until(manager, lambda: "m3" in manager.active_bots)
+    running = await run_manager_until(manager, lambda: "m3" in manager.active_bots)
 
-    assert set(manager.active_bots) == {"m3"}
+    assert running == {"m3"}
     assert builds == ["build", "build"]  # m2 then m3, in one cycle
     assert {"m1", "m2"} <= set(heartbeat.released)  # a failed start never keeps its ownership
     assert manager.start_blocked("m1") and manager.start_blocked("m2")
