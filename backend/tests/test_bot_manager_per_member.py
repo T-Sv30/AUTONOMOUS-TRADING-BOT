@@ -66,9 +66,14 @@ class RecordingHeartbeat:
         self.released: list[str] = []
         self.renewals: list[tuple[float, list[str]]] = []
         self.beats: list[float] = []
+        self.statuses: list[str] = []
+        self.fail_error_beat = False
 
     async def beat(self, *args, **kwargs):
         self.beats.append(time.monotonic())
+        self.statuses.append(kwargs.get("status"))
+        if self.fail_error_beat and kwargs.get("status") == "error":
+            raise RuntimeError("mongo is down")
         if self.on_beat:
             self.on_beat()
         return True
@@ -474,3 +479,59 @@ async def test_a_failure_while_refusing_or_building_one_start_never_stops_anothe
     assert "exchange said" not in logs
     for secret in ALL_SECRET_TEXT:
         assert secret not in logs
+
+
+def keepalive_tasks():
+    return [task for task in asyncio.all_tasks() if task.get_name() == "bot-manager-keepalive" and not task.done()]
+
+
+async def test_a_dead_manager_loop_takes_its_keepalive_with_it():
+    """Re-review N1: if the loop's own error handler fails and start_manager ends, leases stop being renewed."""
+    db = await seeded(members=("m1",))
+    heartbeat = RecordingHeartbeat()
+    heartbeat.fail_error_beat = True  # the error handler's beat fails too, as in a Mongo outage
+    manager = BotManager(db, heartbeat=heartbeat, engine_factory=IdleEngine)
+    manager.POLL_SECONDS = 0.01
+    manager.KEEPALIVE_SECONDS = 0.01
+
+    async def mongo_down(user_ids):
+        await asyncio.sleep(0.05)  # let the keepalive tick first
+        raise RuntimeError("mongo is down")
+
+    manager.suspended_user_ids = mongo_down
+    try:
+        with pytest.raises(RuntimeError):
+            await asyncio.wait_for(manager.start_manager(), timeout=10)
+        assert keepalive_tasks() == []
+        renewed = len(heartbeat.renewals)
+        await asyncio.sleep(0.1)
+        assert len(heartbeat.renewals) == renewed  # nobody renews the leases of an unsupervised worker
+        assert heartbeat.statuses[-1] != "running"
+    finally:
+        manager.running = False
+        for task in keepalive_tasks():
+            task.cancel()
+
+
+async def test_the_keepalive_never_reports_running_over_a_failing_loop():
+    """Re-review Minor: an error beat from the loop is not overwritten with "running" by the keepalive."""
+    db = await seeded(members=("m1",))
+    heartbeat = RecordingHeartbeat()
+    manager = BotManager(db, heartbeat=heartbeat, engine_factory=IdleEngine)
+    manager.POLL_SECONDS = 0.05
+    manager.KEEPALIVE_SECONDS = 0.01
+
+    async def always_failing(user_ids):
+        raise RuntimeError("cycle keeps failing")
+
+    manager.suspended_user_ids = always_failing
+    task = asyncio.create_task(manager.start_manager())
+    try:
+        await asyncio.sleep(0.4)
+    finally:
+        manager.running = False
+        await asyncio.wait_for(task, timeout=10)
+    first_error = heartbeat.statuses.index("error")
+    after = heartbeat.statuses[first_error:]
+    assert after.count("error") >= 5  # the keepalive repeats the error status
+    assert "running" not in after
