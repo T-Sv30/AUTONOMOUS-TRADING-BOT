@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import logging
+import time
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -63,11 +64,18 @@ class RecordingHeartbeat:
         self.on_beat = on_beat
         self.acquired: list[str] = []
         self.released: list[str] = []
+        self.renewals: list[tuple[float, list[str]]] = []
+        self.beats: list[float] = []
 
     async def beat(self, *args, **kwargs):
+        self.beats.append(time.monotonic())
         if self.on_beat:
             self.on_beat()
         return True
+
+    async def renew_active_ownerships(self, user_ids, ttl_seconds=None):
+        self.renewals.append((time.monotonic(), sorted(user_ids)))
+        return {"renewed": len(user_ids)}
 
     async def acquire_bot_ownership(self, user_id):
         self.acquired.append(user_id)
@@ -374,3 +382,93 @@ async def test_due_sweep_checks_oldest_first_and_one_failure_does_not_stop_it(va
     results = await health.check_due(NOW)
     assert results == [("c4", "ok"), ("c3", "ok"), ("c2", "CredentialVaultError"), ("c1", "ok")]
     assert checker.seen == [KEYS["m4"][0], KEYS["m3"][0], KEYS["m1"][0]]
+
+
+class SlowChecker(RecordingChecker):
+    """Answers ok after a delay, like a slow exchange; records when each key's check ran."""
+
+    def __init__(self, delay):
+        super().__init__()
+        self.delay = delay
+        self.windows: dict[str, tuple[float, float]] = {}
+
+    async def check(self, api_key, api_secret):
+        started = time.monotonic()
+        await asyncio.sleep(self.delay)
+        self.windows[api_key] = (started, time.monotonic())
+        return await super().check(api_key, api_secret)
+
+
+async def run_manager_until(manager, condition, limit_seconds=10):
+    task = asyncio.create_task(manager.start_manager())
+    try:
+        deadline = time.monotonic() + limit_seconds
+        while not condition():
+            assert time.monotonic() < deadline, "condition not reached"
+            assert not task.done(), "the manager loop ended early"
+            await asyncio.sleep(0.01)
+    finally:
+        manager.running = False
+        await asyncio.wait_for(task, timeout=limit_seconds)
+
+
+async def test_slow_key_checks_never_let_running_bots_leases_or_the_heartbeat_lapse(vault):
+    """Review I1: a start's live key check must not hold up ownership renewal or the heartbeat for other bots."""
+    sealer, opener = vault
+    db = await seeded(credential(sealer, "c2", "m2"), credential(sealer, "c3", "m3"))  # m1 has no key and starts at once
+    checker = SlowChecker(delay=0.5)
+    heartbeat = RecordingHeartbeat()
+    manager, _ = manager_for(db, opener, checker, heartbeat=heartbeat)
+    manager.POLL_SECONDS = 0.01
+    manager.KEEPALIVE_SECONDS = 0.05
+
+    await run_manager_until(manager, lambda: {"m1", "m2", "m3"} <= set(manager.active_bots))
+
+    for member, also_held in (("m2", {"m1", "m2"}), ("m3", {"m1", "m2", "m3"})):
+        started, ended = checker.windows[KEYS[member][0]]
+        renewed = [ids for at, ids in heartbeat.renewals if started <= at <= ended]
+        # Renewed several times while this member's key was being checked, covering every held ownership.
+        assert len(renewed) >= 3, (member, renewed)
+        assert all(also_held <= set(ids) for ids in renewed), (member, renewed)
+        assert len([at for at in heartbeat.beats if started <= at <= ended]) >= 3
+
+
+async def test_a_failure_while_refusing_or_building_one_start_never_stops_another(vault, caplog):
+    """Review M1 / carry-over 1: a broken alert path or a failing engine build stops only that member, and frees its ownership."""
+    caplog.set_level(logging.DEBUG)
+    sealer, opener = vault
+    db = await seeded(
+        bots=[
+            {"user_id": "m1", "is_active": True, "execution_mode": "live"},  # refused; the alert itself then fails
+            {"user_id": "m2", "is_active": True},  # its engine fails to build
+            {"user_id": "m3", "is_active": True},  # starts in the same cycle
+        ]
+    )
+    heartbeat = RecordingHeartbeat()
+    manager, _ = manager_for(db, opener, RecordingChecker(), heartbeat=heartbeat)
+    manager.POLL_SECONDS = 0.01
+
+    class BrokenAlerts:
+        async def emit(self, *args, **kwargs):
+            raise RuntimeError(LEAKY_TEXT)
+
+    manager.alerts = BrokenAlerts()
+    builds: list[str] = []
+
+    def engine_factory(database, **kwargs):
+        builds.append("build")
+        if len(builds) == 1:
+            raise RuntimeError(LEAKY_TEXT)
+        return IdleEngine(database, **kwargs)
+
+    manager.engine_factory = engine_factory
+    await run_manager_until(manager, lambda: "m3" in manager.active_bots)
+
+    assert set(manager.active_bots) == {"m3"}
+    assert builds == ["build", "build"]  # m2 then m3, in one cycle
+    assert {"m1", "m2"} <= set(heartbeat.released)  # a failed start never keeps its ownership
+    assert manager.start_blocked("m1") and manager.start_blocked("m2")
+    logs = " ".join(str(record.__dict__) for record in caplog.records)
+    assert "exchange said" not in logs
+    for secret in ALL_SECRET_TEXT:
+        assert secret not in logs
