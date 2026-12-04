@@ -49,6 +49,9 @@ class BotManager:
     """Manages paper bot instances with worker lifecycle and ownership renewal."""
 
     POLL_SECONDS = 5
+    # Ownership leases (45 s TTL) and the heartbeat are refreshed this often by a task of their own, so a slow start
+    # (a live key check can take 10 s per key) never lets a running bot's lease lapse or the worker look stale.
+    KEEPALIVE_SECONDS = 10
 
     def __init__(
         self,
@@ -75,6 +78,8 @@ class BotManager:
         self._market = market
         self._owns_market = market is None
         self._blocked_until: dict[str, datetime] = {}
+        # Members whose start is in progress: their ownership is held and renewed while their keys are checked.
+        self._starting: set[str] = set()
 
     @property
     def market(self) -> MarketDataService:
@@ -89,11 +94,12 @@ class BotManager:
         self.stopping = False
         logger.info("Bot Manager started")
         await self.heartbeat.mark_lifecycle(role="worker", status="starting", active_bots=[])
+        keepalive = asyncio.create_task(self.keepalive(), name="bot-manager-keepalive")
 
         while self.running:
             try:
                 active_user_ids = list(self.active_bots.keys())
-                await self.heartbeat.renew_active_ownerships(active_user_ids)
+                await self.heartbeat.renew_active_ownerships(self.held_ownerships())
                 await self.heartbeat.beat(role="worker", status="running", active_bots=active_user_ids)
 
                 active_configs = await self.db.bot_configs.find({"is_active": True}, {"_id": 0}).to_list(MAX_ACTIVE_BOTS + 1)
@@ -111,12 +117,7 @@ class BotManager:
                     if self.start_blocked(user_id):
                         continue
                     if user_id not in self.active_bots or self.active_bots[user_id].done():
-                        acquired = await self.heartbeat.acquire_bot_ownership(user_id)
-                        if not acquired:
-                            logger.info("Bot ownership held by another worker for user %s", user_id)
-                            continue
-                        logger.info("Starting bot for user %s", user_id)
-                        await self.start_bot(user_id)
+                        await self.acquire_and_start(user_id)
 
                 for user_id in list(self.active_bots.keys()):
                     config = await self.db.bot_configs.find_one({"user_id": user_id})
@@ -136,7 +137,55 @@ class BotManager:
                 )
                 await asyncio.sleep(self.POLL_SECONDS)
 
+        keepalive.cancel()
+        try:
+            await keepalive
+        except asyncio.CancelledError:
+            pass
         await self.stop_manager()
+
+    def held_ownerships(self) -> list[str]:
+        """Every bot ownership this manager holds: running bots and starts in progress."""
+        return sorted(set(self.active_bots) | self._starting)
+
+    async def keepalive(self) -> None:
+        """Renew held ownerships and beat every KEEPALIVE_SECONDS, independent of how long the start loop takes."""
+        while self.running:
+            await asyncio.sleep(self.KEEPALIVE_SECONDS)
+            if not self.running:
+                break
+            try:
+                await self.heartbeat.renew_active_ownerships(self.held_ownerships())
+                await self.heartbeat.beat(role="worker", status="running", active_bots=list(self.active_bots.keys()))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # class name only; the next tick tries again
+                log_event(logger, logging.ERROR, "bot_manager_keepalive_failed", error=exc.__class__.__name__)
+
+    async def acquire_and_start(self, user_id: str) -> None:
+        """Acquire one member's ownership and start their bot. Any failure stops only this member."""
+        acquired = False
+        try:
+            acquired = await self.heartbeat.acquire_bot_ownership(user_id)
+            if not acquired:
+                logger.info("Bot ownership held by another worker for user %s", user_id)
+                return
+            logger.info("Starting bot for user %s", user_id)
+            await self.start_bot(user_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # start_bot handles its own failures; this guards the acquire and anything unforeseen
+            log_event(logger, logging.ERROR, "bot_start_failed", user_id=user_id, error=exc.__class__.__name__)
+            if acquired and user_id not in self.active_bots:
+                await self.release_quietly(user_id)
+
+    async def release_quietly(self, user_id: str) -> None:
+        try:
+            await self.heartbeat.release_bot_ownership(user_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # the lease then expires on its own after its TTL
+            log_event(logger, logging.ERROR, "bot_ownership_release_failed", user_id=user_id, error=exc.__class__.__name__)
 
     async def suspended_user_ids(self, user_ids: list[str]) -> set[str]:
         """One batched query per cycle: which of these users an admin has suspended."""
@@ -201,28 +250,35 @@ class BotManager:
         log_event(logger, logging.WARNING, START_BLOCKED_ALERT, user_id=user_id, reason=reason)
         context = {"reason": reason}
         try:
-            await self.alerts.emit(
-                user_id,
-                START_BLOCKED_ALERT,
-                "critical",
-                f"Your bot did not start ({reason}). Check your exchange key; the bot is retried in a few minutes.",
-                context,
-                dedupe_seconds=ALERT_DEDUPE_SECONDS,
-            )
-            for admin_id in await self.admin_ids():
-                if admin_id == user_id:
-                    continue
-                await self.alerts.emit(
-                    admin_id,
-                    ADMIN_START_BLOCKED_ALERT,
-                    "critical",
-                    f"A member's bot did not start ({reason}).",
-                    {**context, "member_id": user_id},
-                    dedupe_seconds=ALERT_DEDUPE_SECONDS,
-                    dedupe_field="member_id",  # one open alert per member, not one for all members
-                )
+            await self.alert_start_refused(user_id, reason, context)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # a broken alert path never stops another member's start; class name only
+            log_event(logger, logging.ERROR, "bot_start_blocked_alert_failed", user_id=user_id, error=exc.__class__.__name__)
         finally:
-            await self.heartbeat.release_bot_ownership(user_id)
+            await self.release_quietly(user_id)
+
+    async def alert_start_refused(self, user_id: str, reason: str, context: dict[str, Any]) -> None:
+        await self.alerts.emit(
+            user_id,
+            START_BLOCKED_ALERT,
+            "critical",
+            f"Your bot did not start ({reason}). Check your exchange key; the bot is retried in a few minutes.",
+            context,
+            dedupe_seconds=ALERT_DEDUPE_SECONDS,
+        )
+        for admin_id in await self.admin_ids():
+            if admin_id == user_id:
+                continue
+            await self.alerts.emit(
+                admin_id,
+                ADMIN_START_BLOCKED_ALERT,
+                "critical",
+                f"A member's bot did not start ({reason}).",
+                {**context, "member_id": user_id},
+                dedupe_seconds=ALERT_DEDUPE_SECONDS,
+                dedupe_field="member_id",  # one open alert per member, not one for all members
+            )
 
     async def start_bot(self, user_id: str):
         """Start a paper bot for a specific user, after checking their keys, with their own adapter."""
@@ -232,20 +288,28 @@ class BotManager:
         if self.start_blocked(user_id):
             return
 
+        self._starting.add(user_id)  # the keepalive renews this member's ownership while their keys are checked
         try:
-            adapter = await self.build_adapter(user_id)
-        except StartRefused as refusal:
-            await self.refuse_start(user_id, refusal.reason)
-            return
-        except Exception as exc:  # recorded by class name only: the text may echo key material
-            await self.refuse_start(user_id, exc.__class__.__name__)
-            return
+            try:
+                adapter = await self.build_adapter(user_id)
+            except StartRefused as refusal:
+                await self.refuse_start(user_id, refusal.reason)
+                return
+            except Exception as exc:  # recorded by class name only: the text may echo key material
+                await self.refuse_start(user_id, exc.__class__.__name__)
+                return
 
-        bot_engine = self.engine_factory(self.db, market=self.market, adapter=adapter, owns_market=False)
-        self.bot_engines[user_id] = bot_engine
-        task = asyncio.create_task(bot_engine.start(user_id), name=f"paper-bot-{user_id}")
-        self.active_bots[user_id] = task
-        logger.info("Bot started for user %s", user_id)
+            try:
+                bot_engine = self.engine_factory(self.db, market=self.market, adapter=adapter, owns_market=False)
+                task = asyncio.create_task(bot_engine.start(user_id), name=f"paper-bot-{user_id}")
+            except Exception as exc:  # class name only; the ownership is released in refuse_start
+                await self.refuse_start(user_id, exc.__class__.__name__)
+                return
+            self.bot_engines[user_id] = bot_engine
+            self.active_bots[user_id] = task
+            logger.info("Bot started for user %s", user_id)
+        finally:
+            self._starting.discard(user_id)
 
     async def stop_bot(self, user_id: str, reason: str = "operator_stop"):
         """Stop a paper bot for a specific user and release ownership."""
