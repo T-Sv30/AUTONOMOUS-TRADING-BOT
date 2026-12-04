@@ -283,8 +283,12 @@ async def test_failed_health_check_blocks_only_that_members_start(vault, caplog)
     heartbeat = RecordingHeartbeat()
     manager, _ = manager_for(db, opener, checker, heartbeat=heartbeat)
 
-    async def explode(credential, now):
-        raise RuntimeError(LEAKY_TEXT)
+    real_check = manager.health.check
+
+    async def explode(credential, now):  # only m6's check raises; everyone else's runs for real
+        if credential["user_id"] == "m6":
+            raise RuntimeError(LEAKY_TEXT)
+        return await real_check(credential, now)
 
     try:
         for member in members:
