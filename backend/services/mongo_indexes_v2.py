@@ -113,6 +113,9 @@ class MongoIndexServiceV2:
         await create(self.db.live_order_transitions, [("transition_hash", 1)], unique=True, sparse=True, name="uniq_live_order_transition_hash")
         await create(self.db.live_post_submit_reconciliation_requirements, [("user_id", 1), ("status", 1), ("created_at", -1)], name="live_post_submit_reconciliation_user_status")
         await create(self.db.live_post_submit_reconciliation_requirements, [("live_order_id", 1)], unique=True, sparse=True, name="uniq_live_post_submit_reconciliation_order")
+        # M3 task 8: the balance-to-ledger reconciler's results and its per-member failed-read counters.
+        await create(self.db.live_balance_reconciliations, [("exchange", 1), ("checked_at", -1)], name="live_balance_reconciliation_exchange_checked")
+        await create(self.db.live_balance_fetch_failures, [("user_id", 1), ("exchange", 1)], unique=True, name="uniq_live_balance_fetch_failure_member")
         await create(self.db.manual_live_pilot_reports, [("user_id", 1), ("generated_at", -1)], name="manual_live_pilot_reports_user_generated")
         await create(self.db.manual_live_pilot_reports, [("user_id", 1), ("live_order_id", 1)], unique=True, name="uniq_manual_live_pilot_report_order")
         await create(self.db.manual_live_pilot_reports, [("report_hash", 1)], unique=True, sparse=True, name="uniq_manual_live_pilot_report_hash")

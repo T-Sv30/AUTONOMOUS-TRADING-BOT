@@ -116,6 +116,23 @@ class CoinbaseLiveExecutionAdapterV2(CoinbaseReadonlyAdapterV2):
             return None
         return self.order_result(data, symbol=symbol, client_order_id=client_order_id)
 
+    async def fetch_balances(self) -> dict[str, float]:
+        """The ExchangeAdapter balance read, over get_accounts (GET /accounts). Read-only; never places anything.
+
+        Total balance (available plus hold) per currency of the operator's one shared account. Currencies with no
+        balance are left out, as get_accounts leaves them out. Failures raise as get_accounts raises them.
+        """
+        totals: dict[str, float] = {}
+        for account in await self.get_accounts():
+            currency = str(account.get("currency") or "").upper()
+            if not currency:
+                raise CoinbaseLiveExecutionError("Coinbase accounts listed a balance without its currency")
+            balance = float(account.get("balance") or 0.0)
+            if not math.isfinite(balance):
+                raise CoinbaseLiveExecutionError("Coinbase accounts listed a non-finite balance")
+            totals[currency] = totals.get(currency, 0.0) + balance
+        return totals
+
     @classmethod
     def order_result(cls, data: dict[str, Any], *, symbol: str, client_order_id: str) -> OrderResult:
         """An OrderResult from a Coinbase Exchange order, with today's normalize_order_response status mapping.

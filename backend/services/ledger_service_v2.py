@@ -242,6 +242,24 @@ class LedgerServiceV2:
         query = {"user_id": user_id, "book": book_filter(book), "symbol": symbol}
         return await self.db.ledger_entries.find(query, {"_id": 0}).sort("created_at", 1).to_list(None)
 
+    async def live_book_units(self, user_ids: list[str] | None = None) -> dict[tuple[str, str | None, str], float]:
+        """Live book units per (member, exchange the fill was booked under, symbol), for every member or only these.
+
+        Reads the live book only. Units are summed and rounded as live_position rounds them; zero positions stay in.
+        """
+        query: dict[str, Any] = {"book": book_filter(LIVE_BOOK)}
+        if user_ids is not None:
+            query["user_id"] = {"$in": list(user_ids)}
+        projection = {"_id": 0, "user_id": 1, "exchange": 1, "symbol": 1, "base_delta": 1}
+        units: dict[tuple[str, str | None, str], float] = {}
+        async for entry in self.db.ledger_entries.find(query, projection):
+            symbol = entry.get("symbol")
+            if not symbol or not entry.get("user_id"):
+                continue
+            key = (str(entry["user_id"]), entry.get("exchange"), str(symbol))
+            units[key] = units.get(key, 0.0) + float(entry.get("base_delta", 0.0) or 0.0)
+        return {key: round(value, 12) for key, value in units.items()}
+
     async def order_trade_ids(
         self, user_id: str, exchange: str, *, order_id: str | None, client_order_id: str | None, book: str = LIVE_BOOK
     ) -> list[str]:
