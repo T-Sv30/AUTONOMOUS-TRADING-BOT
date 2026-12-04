@@ -13,7 +13,7 @@ M3 rules (Task 6, ruling R-6A):
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -69,6 +69,7 @@ class BotManager:
         self.bot_engines: dict[str, BotEngine] = {}
         self.running = False
         self.stopping = False
+        self._stopped = False  # set by a stop_manager that finished every step; a partial stop can be retried
         self.heartbeat = heartbeat or WorkerHeartbeatServiceV2(db)
         # The worker's key health checker; None where no credential private key is held (then a keyed member is refused).
         self.health = health
@@ -95,6 +96,7 @@ class BotManager:
         """Start the bot manager and monitor active paper bot configs."""
         self.running = True
         self.stopping = False
+        self._stopped = False
         logger.info("Bot Manager started")
         await self.heartbeat.mark_lifecycle(role="worker", status="starting", active_bots=[])
         self._loop_status, self._loop_error = "running", None
@@ -202,13 +204,15 @@ class BotManager:
             if acquired and user_id not in self.active_bots:
                 await self.release_quietly(user_id)
 
-    async def release_quietly(self, user_id: str) -> None:
+    async def release_quietly(self, user_id: str) -> bool:
         try:
             await self.heartbeat.release_bot_ownership(user_id)
+            return True
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # the lease then expires on its own after its TTL
             log_event(logger, logging.ERROR, "bot_ownership_release_failed", user_id=user_id, error=exc.__class__.__name__)
+            return False
 
     async def suspended_user_ids(self, user_ids: list[str]) -> set[str]:
         """One batched query per cycle: which of these users an admin has suspended."""
@@ -334,39 +338,82 @@ class BotManager:
         finally:
             self._starting.discard(user_id)
 
-    async def stop_bot(self, user_id: str, reason: str = "operator_stop"):
-        """Stop a paper bot for a specific user and release ownership."""
+    async def stop_bot(self, user_id: str, reason: str = "operator_stop") -> bool:
+        """Stop a paper bot for a specific user and release ownership.
+
+        The local teardown (cancel the task, stop the engine) always happens. The release is best-effort, so a
+        Mongo outage never leaves an engine running. Returns False if any step failed (logged by class name only).
+        """
+        clean = True
         # Cancel the running cycle first so it cannot open a new market data session after the engine stops.
-        task = self.active_bots.get(user_id)
+        task = self.active_bots.pop(user_id, None)
         if task:
             task.cancel()
             try:
                 await task
             except asyncio.CancelledError:
                 pass
-            del self.active_bots[user_id]
+            except Exception as exc:
+                log_event(logger, logging.ERROR, "bot_task_failed_on_stop", user_id=user_id, error=exc.__class__.__name__)
 
-        if user_id in self.bot_engines:
-            await self.bot_engines[user_id].stop()
-            del self.bot_engines[user_id]
+        engine = self.bot_engines.pop(user_id, None)
+        if engine is not None:
+            try:
+                await engine.stop()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                clean = False
+                log_event(logger, logging.ERROR, "bot_engine_stop_failed", user_id=user_id, error=exc.__class__.__name__)
 
-        await self.heartbeat.release_bot_ownership(user_id)
+        if not await self.release_quietly(user_id):
+            clean = False
         logger.info("Bot stopped for user %s: %s", user_id, reason)
+        return clean
+
+    async def _best_effort(self, event: str, call: Callable[[], Awaitable[Any]], default: Any = None) -> tuple[bool, Any]:
+        """Run one heartbeat or Mongo step of the teardown; a failure is logged by class name and never stops the rest."""
+        try:
+            return True, await call()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log_event(logger, logging.ERROR, event, error=exc.__class__.__name__)
+            return False, default
 
     async def stop_manager(self):
-        """Stop the bot manager and all running paper bots."""
-        if self.stopping:
+        """Stop the bot manager and all running paper bots.
+
+        Every bot is stopped locally even if Mongo is down; the heartbeat and release calls are best-effort. A stop
+        that could not finish (a failed release or mark) is not latched, so a later stop_manager finishes the job.
+        """
+        if self.stopping or self._stopped:
             return
         self.stopping = True
         self.running = False
-        await self.heartbeat.mark_lifecycle(role="worker", status="stopping", active_bots=list(self.active_bots.keys()))
+        clean = True
+        try:
+            ok, _ = await self._best_effort(
+                "bot_manager_mark_stopping_failed",
+                lambda: self.heartbeat.mark_lifecycle(role="worker", status="stopping", active_bots=list(self.active_bots.keys())),
+            )
+            clean &= ok
 
-        for user_id in list(self.active_bots.keys()):
-            await self.stop_bot(user_id, reason="manager_shutdown")
+            # One bot's failing stop or release never keeps the others running.
+            for user_id in list(dict.fromkeys([*self.active_bots, *self.bot_engines])):
+                clean &= (await self.stop_bot(user_id, reason="manager_shutdown")) is not False
 
-        released = await self.heartbeat.release_all_owned_bots()
-        if self._owns_market and self._market is not None:
-            await self._market.close()
-            self._market = None
-        await self.heartbeat.mark_stopped(role="worker", metadata={"released_ownerships": released})
-        logger.info("Bot Manager stopped")
+            ok, released = await self._best_effort("bot_manager_release_all_failed", self.heartbeat.release_all_owned_bots, default=0)
+            clean &= ok
+            if self._owns_market and self._market is not None:
+                await self._best_effort("bot_manager_market_close_failed", self._market.close)
+                self._market = None
+            ok, _ = await self._best_effort(
+                "bot_manager_mark_stopped_failed",
+                lambda: self.heartbeat.mark_stopped(role="worker", metadata={"released_ownerships": released}),
+            )
+            clean &= ok
+            self._stopped = clean
+            logger.info("Bot Manager stopped" if clean else "Bot Manager stopped locally; heartbeat or release steps failed")
+        finally:
+            self.stopping = False
