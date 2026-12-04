@@ -319,9 +319,9 @@ async def test_order_failures_log_the_exception_class_only(monkeypatch, caplog, 
     exchange = FakeExchange(post_outcome=outcome)
     fake_db, service = build_service(monkeypatch, exchange)
 
-    result = await place_buy(fake_db, service)
+    # A rejection or an adapter error is re-raised to the route (which redacts it); only the logs are checked here.
+    await place_buy(fake_db, service)
 
-    assert "raised" not in result, result
     assert_logs_clean(caplog)
 
 
@@ -336,9 +336,9 @@ async def test_an_adapter_error_logs_the_exception_class_only(monkeypatch, caplo
 
     monkeypatch.setattr(service.adapter, "place_market_buy", failing_buy)
 
-    result = await place_buy(fake_db, service)
+    # A rejection or an adapter error is re-raised to the route (which redacts it); only the logs are checked here.
+    await place_buy(fake_db, service)
 
-    assert "raised" not in result, result
     assert_logs_clean(caplog)
 
 

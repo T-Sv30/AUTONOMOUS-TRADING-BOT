@@ -31,8 +31,8 @@ logger = logging.getLogger(__name__)
 FINAL_FILL_STATUSES = ("filled", "canceled")
 LIVE_LEDGER_ERROR_MESSAGE = "live fill could not be booked"
 # Exchange errors are stored as "<exception class>: <fixed message>" (the M-3 rule): their raw text may carry
-# request URLs, response bodies or credentials, so it goes to logger.exception only, never to Mongo, audits,
-# alerts or responses.
+# request URLs, response bodies or credentials, so it goes nowhere: not to Mongo, audits, alerts, responses or
+# logs. Adapter failures are logged by exception class only, without a traceback.
 SUBMIT_UNKNOWN_MESSAGE = "live order outcome unknown after send"
 SUBMIT_REJECTED_MESSAGE = "live order rejected by the exchange"
 SUBMIT_ADAPTER_ERROR_MESSAGE = "live order adapter error"
@@ -394,7 +394,7 @@ class LiveTradingServiceV2:
                     dry_run=dry_run,
                 )
         except CoinbaseLiveOrderUnknownOutcome as exc:
-            logger.exception("live order %s outcome unknown after send", live_order_id)
+            logger.error("live order %s outcome unknown after send: %s", live_order_id, type(exc).__name__)
             return await self._record_unknown_outcome(
                 user_id=user_id,
                 live_order_id=live_order_id,
@@ -403,7 +403,7 @@ class LiveTradingServiceV2:
                 error=f"{type(exc).__name__}: {SUBMIT_UNKNOWN_MESSAGE}",
             )
         except CoinbaseLiveExecutionError as exc:
-            logger.exception("live order %s failed at the adapter", live_order_id)
+            logger.error("live order %s failed at the adapter: %s", live_order_id, type(exc).__name__)
             if exc.status is not None and 400 <= exc.status < 500:
                 error = f"{type(exc).__name__}: {SUBMIT_REJECTED_MESSAGE} (HTTP {exc.status})"
                 await self.lifecycle.rejected(live_order_id, error)
@@ -621,7 +621,7 @@ class LiveTradingServiceV2:
             exchange_order = await self.adapter.get_order_by_client_oid(client_order_id)
         except Exception as exc:  # noqa: BLE001 - any lookup failure leaves the outcome unknown
             # The outcome is still unknown: keep the state and the halt.
-            logger.exception("order lookup for unknown live order %s failed", live_order_id)
+            logger.error("order lookup for unknown live order %s failed: %s", live_order_id, type(exc).__name__)
             error = f"{type(exc).__name__}: {RESOLVE_LOOKUP_FAILED_MESSAGE}"
             await self._audit({**base_audit, "status": "resolve_lookup_failed", "error": error})
             return {"success": False, "status": "submit_unknown", "live_order_id": live_order_id, "resolution": "lookup_failed", "error": error}
