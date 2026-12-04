@@ -16,6 +16,7 @@ from ccxt.base import errors as ccxt_errors
 
 from services.exchange_adapter_v2 import (
     AdapterAuthError,
+    AdapterAuthErrorAfterSend,
     AdapterError,
     AdapterUnavailable,
     AdapterUnknownOutcome,
@@ -271,6 +272,8 @@ class CcxtAdapterV2:
 
         Before the order request: AdapterAuthError, AdapterUnavailable or AdapterError, and nothing was sent.
         From the order request on, any failure is AdapterUnknownOutcome: look the order up by client order id.
+        An exchange auth or permission refusal from then on is AdapterAuthErrorAfterSend, which is both an
+        AdapterUnknownOutcome and an AdapterAuthError.
         """
         ccxt_side = self._side(side)
         if not client_order_id:
@@ -300,7 +303,10 @@ class CcxtAdapterV2:
         except Exception as exc:  # noqa: BLE001 - after the send, every failure leaves the outcome unknown
             name = type(exc).__name__
             logger.warning("%s market order %s outcome unknown after send: %s", self.exchange_id, client_order_id, name)
-            error = AdapterUnknownOutcome(f"{self.exchange_id} create_market_order outcome unknown after send: {name}", error_class=name)
+            # An auth refusal (PermissionDenied and AccountSuspended included) is still an unknown outcome, and also
+            # an auth error so the caller can suspend the key.
+            kind = AdapterAuthErrorAfterSend if isinstance(exc, ccxt_errors.AuthenticationError) else AdapterUnknownOutcome
+            error = kind(f"{self.exchange_id} create_market_order outcome unknown after send: {name}", error_class=name)
         raise error
 
     async def fetch_order_by_client_id(self, client_order_id: str, symbol: str) -> OrderResult | None:

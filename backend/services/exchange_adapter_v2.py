@@ -13,6 +13,7 @@ from services.live_fill_recorder_v2 import ExchangeFill
 __all__ = [
     "ORDER_STATUSES",
     "AdapterAuthError",
+    "AdapterAuthErrorAfterSend",
     "AdapterError",
     "AdapterUnavailable",
     "AdapterUnknownOutcome",
@@ -86,6 +87,14 @@ class AdapterUnavailable(AdapterError):
 
 class AdapterUnknownOutcome(AdapterError):
     """An order request was sent and its result is unknown. Never retry it blind: look it up by client order id."""
+
+
+class AdapterAuthErrorAfterSend(AdapterUnknownOutcome, AdapterAuthError):
+    """The exchange refused the key after the order request was sent (for example a key revoked mid-day).
+
+    It is first an unknown outcome: halt and resolve by client order id, never re-submit. It is also an auth error,
+    so a caller that catches AdapterAuthError can suspend the key (CredentialHealthV2.on_order_auth_error).
+    """
 
 
 @runtime_checkable
