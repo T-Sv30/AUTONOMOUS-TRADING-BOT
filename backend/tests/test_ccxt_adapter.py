@@ -254,21 +254,36 @@ async def test_client_order_id_is_sent_in_the_exchange_specific_field(fixture_na
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fixture_name", BUYS)
-async def test_lookup_by_client_order_id_finds_the_order_or_none(fixture_name):
+async def test_lookup_by_client_order_id_finds_the_order(fixture_name):
     adapter, exchange, fixture = build(fixture_name)
     client_order_id = fixture["request"]["client_order_id"]
 
     found = await adapter.fetch_order_by_client_id(client_order_id, "BTC-USD")
-    missing = await adapter.fetch_order_by_client_id("never-sent", "BTC-USD")
 
     assert found is not None
     assert (found.order_id, found.status, found.client_order_id) == (fixture["expected"]["order_id"], "filled", client_order_id)
     assert [fill.trade_id for fill in found.fills] == fixture["expected"]["trade_ids"]
-    assert missing is None
     assert exchange.called("create_order") == []
     if fixture_name.startswith("kraken"):
+        # Kraken filters on cl_ord_id server-side across open and closed orders: a miss is a real "never placed".
+        missing = await adapter.fetch_order_by_client_id("never-sent", "BTC-USD")
+        assert missing is None
         assert exchange.called("fetch_closed_orders")[0][3] == {"cl_ord_id": client_order_id}
         assert exchange.called("fetch_open_orders")[0][3] == {"cl_ord_id": client_order_id}
+
+
+@pytest.mark.asyncio
+async def test_a_coinbase_lookup_that_misses_the_client_order_id_is_inconclusive_not_none():
+    # Coinbase lists only a bounded page of recent orders, so a miss there does not prove the order was never placed.
+    # None would let resolve_unknown mark it failed and release the halt; inconclusive keeps it unknown and halted.
+    adapter, exchange, _ = build("coinbase_market_buy")
+
+    with pytest.raises(AdapterUnavailable) as raised:
+        await adapter.fetch_order_by_client_id("never-sent", "BTC-USD")
+
+    assert "client_order_id lookup inconclusive" in str(raised.value)
+    assert_clean(raised.value)
+    assert exchange.called("create_order") == []
 
 
 @pytest.mark.asyncio
