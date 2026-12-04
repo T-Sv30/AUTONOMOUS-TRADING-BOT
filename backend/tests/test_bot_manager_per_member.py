@@ -312,6 +312,10 @@ async def test_failed_health_check_blocks_only_that_members_start(vault, caplog)
         assert blocked["m5"]["context"]["reason"] == "not_paper"
         assert blocked["m6"]["context"]["reason"] == "RuntimeError"
         assert all(alert["severity"] == "critical" for alert in blocked.values())
+        # The admin gets one alert per blocked member; one member's alert never absorbs another's.
+        admin_blocked = [alert for alert in alerts_for(db, "a1") if alert["type"] == "member_bot_start_blocked"]
+        assert sorted(alert["context"]["member_id"] for alert in admin_blocked) == ["m1", "m3", "m5", "m6"]
+        assert alerts_for(db, "a2") == []
         # A blocked member's ownership is released, so nothing holds it.
         assert {"m1", "m3", "m5", "m6"} <= set(heartbeat.released)
         assert "m2" not in heartbeat.released
