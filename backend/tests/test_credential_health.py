@@ -699,3 +699,55 @@ async def test_the_breaker_also_holds_order_path_auth_errors(vault):
     db.exchange_credentials.docs.append(credential(sealer, "k-m1", "m1"))
     await service.on_order_auth_error("m1", "kraken", NOW + timedelta(minutes=1))
     assert stored(db, "k-m1")["status"] == "suspended"
+
+
+# --- Batch B gate re-review N1: held findings keep their auth-type identity in the share ------------------------
+
+TWELVE = [f"m{i}" for i in range(1, 13)]
+
+
+async def test_twelve_members_all_refused_suspend_exactly_the_threshold(vault):
+    """Held keys count as refusals for the 50% share, so the breaker stays open for the rest of the sweep."""
+    sealer, opener = vault
+    db = await coinbase_members(sealer, TWELVE)
+    service = health(db, opener, coinbase=Exchange(COINBASE_401))
+
+    results = dict(await service.check_due(NOW))
+
+    threshold = health_module.BREAKER_MIN_MEMBERS
+    suspended = [m for m in TWELVE if stored(db, f"c-{m}")["status"] == "suspended"]
+    assert suspended == TWELVE[:threshold]
+    assert [results[f"c-{m}"] for m in TWELVE[threshold:]] == ["unavailable"] * (len(TWELVE) - threshold)
+    held = [c for c in db.credential_checks.docs if c["outcome"] == "unavailable"]
+    assert len(held) == len(TWELVE) - threshold
+    assert all(c["held_finding"] == "invalid" for c in held)
+    assert len(breaker_alerts(db, "a1")) == 1
+
+
+async def test_a_second_window_with_the_same_members_suspends_at_most_the_threshold_more(vault):
+    sealer, opener = vault
+    db = await coinbase_members(sealer, TWELVE)
+    service = health(db, opener, coinbase=Exchange(COINBASE_401))
+    await service.check_due(NOW)
+    first = sum(stored(db, f"c-{m}")["status"] == "suspended" for m in TWELVE)
+
+    # A new window: the first sweep's suspensions and holds are older than BREAKER_WINDOW_SECONDS.
+    await service.check_due(NOW + timedelta(seconds=health_module.BREAKER_WINDOW_SECONDS + 60))
+
+    second = sum(stored(db, f"c-{m}")["status"] == "suspended" for m in TWELVE)
+    assert first == health_module.BREAKER_MIN_MEMBERS
+    assert second - first <= health_module.BREAKER_MIN_MEMBERS
+
+
+async def test_ordinary_unavailable_checks_do_not_count_as_refusals(vault):
+    """Only held auth findings join the share: a 5xx outage on other keys still dilutes it, as it should."""
+    sealer, opener = vault
+    db = await coinbase_members(sealer, TWELVE)
+    down = health(db, opener, coinbase=Exchange({"status": 503, "body": None}))
+    for member in TWELVE[:6]:
+        assert (await down.check(stored(db, f"c-{member}"), NOW)).outcome == "unavailable"
+    refused = health(db, opener, coinbase=Exchange(COINBASE_401))
+    outcomes = [(await refused.check(stored(db, f"c-{m}"), NOW + timedelta(minutes=1))).outcome for m in TWELVE[6:10]]
+    # 3 refused of 9 checked members is under half: the fourth refusal still suspends.
+    assert outcomes == ["invalid"] * 4
+    assert breaker_alerts(db, "a1") == []
