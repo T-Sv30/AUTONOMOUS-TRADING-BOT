@@ -223,3 +223,71 @@ async def test_resolve_refuses_another_users_order(monkeypatch):
     assert resolved["status"] == "not_found"
     assert exchange.gets == []
     assert await state_of(fake_db, order_id) == "submit_unknown"
+
+
+# Task 3 carry-over (Batch A gate concern 3): exchange exception text never reaches Mongo, audits, alerts or the
+# response. Only the exception class and a fixed message are stored.
+LEAK = "FAKE-API-SECRET-91b2e4"
+
+
+def assert_no_leak(fake_db, *results):
+    for result in results:
+        assert LEAK not in repr(result)
+    for collection in ("live_order_transitions", "live_order_audits", "alerts", "live_halts", "live_post_submit_reconciliation_requirements"):
+        assert LEAK not in repr(getattr(fake_db, collection).docs), collection
+
+
+@pytest.mark.asyncio
+async def test_unknown_outcome_keeps_exception_text_out_of_mongo_alerts_and_the_response(monkeypatch):
+    exchange = FakeExchange(post_outcome=TimeoutError(f"timed out talking to https://api.example/?secret={LEAK}"))
+    fake_db, service = build_service(monkeypatch, exchange)
+
+    result = await place_buy(fake_db, service)
+
+    assert result["status"] == "submit_unknown", result
+    assert result["error"].startswith("CoinbaseLiveOrderUnknownOutcome")
+    assert_no_leak(fake_db, result)
+
+
+@pytest.mark.asyncio
+async def test_a_rejection_keeps_exception_text_out_of_mongo_and_alerts(monkeypatch):
+    exchange = FakeExchange(post_outcome=FakeResponse(400, {"message": f"invalid signature for key {LEAK}"}))
+    fake_db, service = build_service(monkeypatch, exchange)
+
+    result = await place_buy(fake_db, service)
+    order_id = first_order_id(fake_db)
+
+    assert await state_of(fake_db, order_id) == "rejected", result
+    assert_no_leak(fake_db)
+    rejected = next(doc for doc in fake_db.live_order_transitions.docs if doc["state"] == "rejected")
+    assert rejected["metadata"]["error"].startswith("CoinbaseLiveExecutionError")
+
+
+@pytest.mark.asyncio
+async def test_an_adapter_error_keeps_exception_text_out_of_mongo_and_alerts(monkeypatch):
+    exchange = FakeExchange(post_outcome=None)
+    fake_db, service = build_service(monkeypatch, exchange)
+
+    async def failing_buy(*args, **kwargs):
+        raise CoinbaseLiveExecutionError(f"signing failed with secret {LEAK}")
+
+    monkeypatch.setattr(service.adapter, "place_market_buy", failing_buy)
+
+    result = await place_buy(fake_db, service)
+    order_id = first_order_id(fake_db)
+
+    assert await state_of(fake_db, order_id) == "failed", result
+    assert_no_leak(fake_db)
+    assert any(audit.get("status") == "adapter_error" for audit in fake_db.live_order_audits.docs)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_resolve_lookup_keeps_exception_text_out_of_the_audit_and_the_response(monkeypatch):
+    exchange, fake_db, service, order_id = await unknown_order(monkeypatch, TimeoutError(f"lookup timed out at https://api.example/?secret={LEAK}"))
+
+    resolved = await service.resolve_unknown(USER, order_id)
+
+    assert resolved["resolution"] == "lookup_failed", resolved
+    assert resolved["error"].startswith("CoinbaseLiveExecutionError")
+    assert_no_leak(fake_db, resolved)
+    assert any(audit.get("status") == "resolve_lookup_failed" for audit in fake_db.live_order_audits.docs)

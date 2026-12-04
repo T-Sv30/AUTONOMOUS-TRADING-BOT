@@ -389,3 +389,49 @@ async def test_a_booking_failure_keeps_exception_text_out_of_the_audit_the_alert
     assert FAKE_SECRET not in repr(result)
     assert FAKE_SECRET not in repr(fake_db.live_order_audits.docs)
     assert FAKE_SECRET not in repr(fake_db.alerts.docs)
+
+
+# Task 3 carry-over (Task 1 ruling I3): one trade-id source per order. An order booked under a synthetic
+# "order:" / "client_order:" trade id must never also be booked under a real exchange trade id, or the reverse:
+# the ledger's unique index keys on the trade id, so a second source would book the same fill twice.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ({"trade_id": "order:ex-9", "order_id": "ex-9"}, {"trade_id": "real-9", "order_id": "ex-9"}),
+        ({"trade_id": "real-9", "order_id": "ex-9"}, {"trade_id": "order:ex-9", "order_id": "ex-9"}),
+        ({"trade_id": "client_order:client-9", "order_id": None}, {"trade_id": "real-9", "order_id": "ex-9"}),
+        ({"trade_id": "real-9", "order_id": "ex-9"}, {"trade_id": "client_order:client-9", "order_id": None}),
+        ({"trade_id": "order:ex-9", "order_id": "ex-9"}, {"trade_id": "client_order:client-9", "order_id": "ex-9"}),
+    ],
+    ids=["synthetic_then_real", "real_then_synthetic", "client_synthetic_then_real", "real_then_client_synthetic", "two_synthetics"],
+)
+async def test_one_order_is_never_booked_under_two_trade_id_sources(first, second):
+    db = await indexed_db()
+    recorder = LiveFillRecorderV2(db)
+    await recorder.record("user-1", fill(**{"client_order_id": "client-9", **first}), live_order_id="live-9")
+
+    with pytest.raises(LiveLedgerError):
+        await recorder.record("user-1", fill(**{"client_order_id": "client-9", **second}), live_order_id="live-9")
+
+    assert {entry["trade_id"] for entry in live_entries(db)} == {first["trade_id"]}
+    assert len(live_entries(db)) == 2
+
+
+@pytest.mark.asyncio
+async def test_several_real_trades_of_one_order_and_a_synthetic_replay_still_book():
+    db = await indexed_db()
+    recorder = LiveFillRecorderV2(db)
+
+    await recorder.record("user-1", fill("real-a", order_id="ex-7", client_order_id="client-7", base_units=0.001), live_order_id="live-7")
+    await recorder.record("user-1", fill("real-b", order_id="ex-7", client_order_id="client-7", base_units=0.002), live_order_id="live-7")
+    await recorder.record("user-1", fill("order:ex-8", order_id="ex-8", client_order_id="client-8"), live_order_id="live-8")
+    replay = await recorder.record("user-1", fill("order:ex-8", order_id="ex-8", client_order_id="client-8"), live_order_id="live-8")
+
+    assert replay is None
+    assert sorted({entry["trade_id"] for entry in live_entries(db)}) == ["order:ex-8", "real-a", "real-b"]
+    # The same ids on another member or another exchange are a different order.
+    await recorder.record("user-2", fill("real-c", order_id="ex-8", client_order_id="client-8"), live_order_id="live-x")
+    await recorder.record("user-1", fill("real-d", exchange="kraken", order_id="ex-8", client_order_id="client-8"), live_order_id="live-y")
