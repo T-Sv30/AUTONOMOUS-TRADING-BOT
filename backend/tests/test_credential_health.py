@@ -546,7 +546,12 @@ async def test_indexes_cover_credential_checks():
     db = FakeDB()
     result = await MongoIndexServiceV2(db).ensure_indexes()
     names = set(result["created_or_verified"])
-    assert {"credential_checks_credential_checked", "credential_checks_user_checked", "exchange_credentials_status_checked"} <= names
+    assert {
+        "credential_checks_credential_checked",
+        "credential_checks_user_checked",
+        "credential_checks_exchange_checked",
+        "exchange_credentials_status_checked",
+    } <= names
 
 
 # --- Batch B gate I2(b): the auth-finding breaker -------------------------------------------------------------
@@ -621,7 +626,8 @@ async def test_a_single_members_401_still_suspends_at_once(vault):
     result = await health(db, opener, coinbase=Exchange(COINBASE_401)).check(stored(db, "c-m5"), NOW + timedelta(minutes=1))
 
     assert result.outcome == "invalid" and result.suspended is True
-    assert_suspended(db, "c-m5", "invalid")
+    record = stored(db, "c-m5")
+    assert (record["status"], record["suspended_reason"]) == ("suspended", "invalid")
     assert bot(db, "m5")["is_active"] is False
     assert_critical_to_member_and_admins(db, "m5")
     assert breaker_alerts(db, "a1") == []

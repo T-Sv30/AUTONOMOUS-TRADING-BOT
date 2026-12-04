@@ -15,6 +15,10 @@ real money is involved.
 
 Keep the frontend and the api on the same site so the refresh cookie, which is SameSite=Strict, is sent.
 
+The worker's clock must be NTP-synced. Coinbase API tokens live only 120 seconds, so a worker clock about two
+minutes off makes Coinbase refuse every member's key; the worker's breaker then holds the refusals as
+"unavailable" after three suspensions and alerts every admin, but those first suspensions still happen.
+
 ## Secrets
 
 Secrets are set as Railway service variables, which Railway injects as environment variables at startup.

@@ -9,6 +9,16 @@ UNAVAILABLE_LIMIT consecutive unavailable checks spanning at least UNAVAILABLE_M
 An ok check resets the count. A suspended credential is never reactivated here: the member connects a key again.
 Only the member who owns the key is touched; no position is closed.
 
+Suspension keeps the sealed key: status "suspended" alone keeps it from ever being opened (every read that opens a
+key filters on status "active"), and an operator can still undo a false suspension.
+
+Breaker (common-mode faults: a worker clock behind by about two minutes makes every Coinbase JWT fail; an exchange
+auth outage answers 401 to everyone): within BREAKER_WINDOW_SECONDS on one exchange, once auth-type suspensions
+("invalid" or "no_trade" found by a check or an order) reach BREAKER_MIN_MEMBERS distinct members and at least
+BREAKER_MIN_SHARE of the credentials checked there, every further auth-type finding on that exchange is recorded as
+"unavailable" (check_failures + 1, no suspension) and every admin gets one critical alert per hour. "can_withdraw"
+is never held. The window is counted from credential_checks.
+
 Key material: a credential is opened only by re-reading it with its id, its owner and status "active". The plaintext
 lives in a local dict for one check and is cleared after it. Nothing written to Mongo, alerts or logs holds the key,
 the secret or exchange error text; errors are recorded by class name only.
@@ -50,6 +60,16 @@ MEMBER_UNAVAILABLE_ALERT = "exchange_key_check_unavailable"
 BOT_HALT_REASON = "exchange_key_suspended"
 # One open warning per member is refreshed instead of a new one per failed check.
 UNAVAILABLE_ALERT_DEDUPE_SECONDS = 3600
+
+# The auth-finding breaker (see the module docstring).
+BREAKER_WINDOW_SECONDS = 600
+BREAKER_MIN_MEMBERS = 3
+BREAKER_MIN_SHARE = 0.5
+BREAKER_ALERT_DEDUPE_SECONDS = 3600
+ADMIN_BREAKER_ALERT = "exchange_key_suspension_breaker"
+# Findings the breaker may hold, and the check sources that count as one (not "unavailable_limit").
+AUTH_FINDINGS = (INVALID, NO_TRADE)
+AUTH_FINDING_SOURCES = ("scheduled", "order")
 
 # Metadata only: never the sealed key.
 METADATA_PROJECTION = {"_id": 0, "sealed": 0}
@@ -142,6 +162,10 @@ class CredentialHealthV2:
             return await self._record_ok(record, permissions, now)
         if outcome == UNAVAILABLE:
             return await self._record_unavailable(record, now, error)
+        if outcome in AUTH_FINDINGS:
+            held = await self._hold_if_breaker_open(record, outcome, now, error=error, source="scheduled")
+            if held is not None:
+                return held
         return await self._suspend(record, outcome, now, error=error, source="scheduled", failures=record.get("check_failures", 0))
 
     async def on_order_auth_error(self, user_id: str, exchange: str, now: datetime) -> None:
@@ -150,7 +174,9 @@ class CredentialHealthV2:
             {"user_id": user_id, "exchange": exchange, "status": "active"}, METADATA_PROJECTION
         )
         if record:
-            await self._suspend(record, INVALID, now, error="AdapterAuthError", source="order", failures=record.get("check_failures", 0))
+            held = await self._hold_if_breaker_open(record, INVALID, now, error="AdapterAuthError", source="order")
+            if held is None:
+                await self._suspend(record, INVALID, now, error="AdapterAuthError", source="order", failures=record.get("check_failures", 0))
         else:
             await self._stop_bots(user_id, exchange, now)
             log_event(logger, logging.WARNING, "exchange_key_order_auth_error_no_active_key", user_id=user_id, exchange=exchange)
@@ -187,7 +213,49 @@ class CredentialHealthV2:
         log_event(logger, logging.INFO, "exchange_key_check_ok", user_id=record["user_id"], exchange=record["exchange"])
         return HealthResult(OK, record["id"], 0)
 
-    async def _record_unavailable(self, record: dict[str, Any], now: datetime, error: str | None) -> HealthResult:
+    async def _breaker_count(self, exchange: str, now: datetime) -> int | None:
+        """The number of members with an auth-type suspension on this exchange in the window, if the breaker is open."""
+        cutoff = _iso(now - timedelta(seconds=BREAKER_WINDOW_SECONDS))
+        checks = await self.db.credential_checks.find(
+            {"exchange": exchange, "checked_at": {"$gte": cutoff}}, {"_id": 0, "credential_id": 1, "user_id": 1, "outcome": 1, "source": 1}
+        ).to_list(None)
+        checked = {check["credential_id"] for check in checks}
+        refused = [check for check in checks if check.get("outcome") in AUTH_FINDINGS and check.get("source") in AUTH_FINDING_SOURCES]
+        members = {check["user_id"] for check in refused}
+        credentials = {check["credential_id"] for check in refused}
+        if len(members) >= BREAKER_MIN_MEMBERS and checked and len(credentials) >= BREAKER_MIN_SHARE * len(checked):
+            return len(members)
+        return None
+
+    async def _hold_if_breaker_open(self, record: dict[str, Any], finding: str, now: datetime, *, error: str | None, source: str) -> HealthResult | None:
+        """With the breaker open, record an auth-type finding as unavailable instead of suspending. None when closed."""
+        exchange = record["exchange"]
+        count = await self._breaker_count(exchange, now)
+        if count is None:
+            return None
+        log_event(logger, logging.WARNING, "exchange_key_suspension_held", user_id=record["user_id"], exchange=exchange, finding=finding, source=source, error=error)
+        result = await self._record_unavailable(record, now, error, source=source, held_finding=finding)
+        await self._alert_breaker(exchange, count)
+        return result
+
+    async def _alert_breaker(self, exchange: str, count: int) -> None:
+        minutes = BREAKER_WINDOW_SECONDS // 60
+        for admin_id in await self._admin_ids():
+            await self.alerts.emit(
+                admin_id,
+                ADMIN_BREAKER_ALERT,
+                "critical",
+                f"{count} members' {exchange} keys were refused within {minutes} minutes, so further {exchange} key refusals "
+                "are held as unavailable instead of suspended. Check that the worker clock is NTP-synced and whether "
+                f"{exchange} has an outage.",
+                context={"exchange": exchange, "suspended_members": count, "window_seconds": BREAKER_WINDOW_SECONDS},
+                dedupe_seconds=BREAKER_ALERT_DEDUPE_SECONDS,
+                dedupe_field="exchange",
+            )
+
+    async def _record_unavailable(
+        self, record: dict[str, Any], now: datetime, error: str | None, *, source: str = "scheduled", held_finding: str | None = None
+    ) -> HealthResult:
         credentials = self.db.exchange_credentials
         owner_active = {"id": record["id"], "user_id": record["user_id"], "status": "active"}
         # checked_at stays put, so the credential stays due and the next sweep tries again.
@@ -205,7 +273,7 @@ class CredentialHealthV2:
         if failures >= UNAVAILABLE_LIMIT and span >= UNAVAILABLE_MIN_SPAN_SECONDS:
             return await self._suspend(updated, INVALID, now, error=error, source="unavailable_limit", failures=failures)
 
-        await self._write_check(record, UNAVAILABLE, failures, now, error=error, source="scheduled")
+        await self._write_check(record, UNAVAILABLE, failures, now, error=error, source=source, held_finding=held_finding)
         exchange = record["exchange"]
         await self.alerts.emit(
             record["user_id"],
@@ -220,13 +288,11 @@ class CredentialHealthV2:
 
     async def _suspend(self, record: dict[str, Any], reason: str, now: datetime, *, error: str | None, source: str, failures: int) -> HealthResult:
         user_id, exchange = record["user_id"], record["exchange"]
-        # The sealed key goes with the suspension: a suspended record is never opened again.
+        # The sealed key stays (batch B gate I2a): status "suspended" alone keeps it from ever being opened again,
+        # and an operator can still undo a false suspension. Deleting the record (M2) drops it.
         result = await self.db.exchange_credentials.update_one(
             {"id": record["id"], "user_id": user_id, "status": "active"},
-            {
-                "$set": {"status": SUSPENDED, "suspended_reason": reason, "suspended_at": _iso(now), "checked_at": _iso(now)},
-                "$unset": {"sealed": ""},
-            },
+            {"$set": {"status": SUSPENDED, "suspended_reason": reason, "suspended_at": _iso(now), "checked_at": _iso(now)}},
         )
         await self._stop_bots(user_id, exchange, now)
         await self._write_check(record, reason, failures, now, error=error, source=source)
@@ -268,17 +334,20 @@ class CredentialHealthV2:
                 context={**context, "member_id": record["user_id"]},
             )
 
-    async def _write_check(self, record: dict[str, Any], outcome: str, failures: int, now: datetime, *, error: str | None, source: str) -> None:
-        await self.db.credential_checks.insert_one(
-            {
-                "id": str(uuid.uuid4()),
-                "credential_id": record["id"],
-                "user_id": record["user_id"],
-                "exchange": record["exchange"],
-                "outcome": outcome,
-                "check_failures": failures,
-                "error": error,
-                "source": source,
-                "checked_at": _iso(now),
-            }
-        )
+    async def _write_check(
+        self, record: dict[str, Any], outcome: str, failures: int, now: datetime, *, error: str | None, source: str, held_finding: str | None = None
+    ) -> None:
+        check = {
+            "id": str(uuid.uuid4()),
+            "credential_id": record["id"],
+            "user_id": record["user_id"],
+            "exchange": record["exchange"],
+            "outcome": outcome,
+            "check_failures": failures,
+            "error": error,
+            "source": source,
+            "checked_at": _iso(now),
+        }
+        if held_finding:
+            check["held_finding"] = held_finding  # the breaker recorded this auth-type finding as unavailable
+        await self.db.credential_checks.insert_one(check)

@@ -141,6 +141,8 @@ class MongoIndexServiceV2:
         await create(self.db.exchange_credentials, [("status", 1), ("checked_at", 1)], name="exchange_credentials_status_checked")
         await create(self.db.credential_checks, [("credential_id", 1), ("checked_at", -1)], name="credential_checks_credential_checked")
         await create(self.db.credential_checks, [("user_id", 1), ("checked_at", -1)], name="credential_checks_user_checked")
+        # The auth-finding breaker counts one exchange's checks in a rolling window.
+        await create(self.db.credential_checks, [("exchange", 1), ("checked_at", -1)], name="credential_checks_exchange_checked")
         await create(self.db.auth_failures, [("email", 1), ("created_at", -1)], name="auth_failures_email_created")
         await drop(self.db.auth_failures, "auth_failures_ttl")
         await create(self.db.auth_failures, [("created_at_ts", 1)], expireAfterSeconds=3600, name="auth_failures_ttl_ts")
