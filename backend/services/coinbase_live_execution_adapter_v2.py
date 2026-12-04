@@ -6,6 +6,7 @@ from typing import Any
 import aiohttp
 
 from services.coinbase_readonly_adapter_v2 import CoinbaseReadonlyAdapterV2, CoinbaseReadonlyError
+from services.env_numbers_v2 import LIVE_ORDER_TIMEOUT_MAX_SECONDS
 from services.settings_v2 import parse_kill_switch
 
 DEFAULT_LIVE_ORDER_TIMEOUT_SECONDS = 10.0
@@ -52,7 +53,10 @@ class CoinbaseLiveExecutionAdapterV2(CoinbaseReadonlyAdapterV2):
             value = float(os.getenv("LIVE_ORDER_TIMEOUT_SECONDS", str(DEFAULT_LIVE_ORDER_TIMEOUT_SECONDS)))
         except ValueError:
             return DEFAULT_LIVE_ORDER_TIMEOUT_SECONDS
-        return value if math.isfinite(value) and value > 0 else DEFAULT_LIVE_ORDER_TIMEOUT_SECONDS
+        if not math.isfinite(value) or value <= 0:
+            return DEFAULT_LIVE_ORDER_TIMEOUT_SECONDS
+        # Never past the cap settings load enforces: the live_limits lock must outlive the request.
+        return min(value, float(LIVE_ORDER_TIMEOUT_MAX_SECONDS))
 
     async def _post_private(self, request_path: str, payload: dict[str, Any]) -> Any:
         self.assert_live_orders_not_killed()

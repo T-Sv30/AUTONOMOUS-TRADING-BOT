@@ -20,12 +20,17 @@ class NumericSetting:
     maximum: float
 
 
+# Half the live_limits lock TTL (60 s): the other half is left for the read-back and the fill booking.
+LIVE_ORDER_TIMEOUT_MAX_SECONDS = 30
+
 NUMERIC_SETTINGS: dict[str, NumericSetting] = {
     "MARKET_DATA_TIMEOUT_SECONDS": NumericSetting(float, 10.0, 1, 120),
     "SIM_SPREAD_BPS": NumericSetting(float, 2.0, 0, 100),
     "PAPER_EXTRA_SLIPPAGE_BPS": NumericSetting(float, 0.0, 0, 100),
     "PAPER_FALLBACK_SPREAD_BPS": NumericSetting(float, 2.0, 0, 100),
-    "LIVE_ORDER_TIMEOUT_SECONDS": NumericSetting(float, 10.0, 1, 60),
+    # Capped well under the 60 s live_limits lock TTL (live_limits_v2.LIMITS_LOCK_TTL_SECONDS), which covers the
+    # whole submit and the fill booking: a longer request could outlive the lock and let a second order in.
+    "LIVE_ORDER_TIMEOUT_SECONDS": NumericSetting(float, 10.0, 1, LIVE_ORDER_TIMEOUT_MAX_SECONDS),
     "RISK_METRICS_RETENTION_DAYS": NumericSetting(int, 30, 1, 3650),
     "ACCESS_TOKEN_MINUTES": NumericSetting(int, 15, 5, 60),
     "REFRESH_TOKEN_DAYS": NumericSetting(int, 14, 1, 30),

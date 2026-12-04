@@ -18,6 +18,7 @@ from services.exchange_adapter_v2 import (
     AdapterAuthError,
     AdapterAuthErrorAfterSend,
     AdapterError,
+    AdapterFillsIncomplete,
     AdapterUnavailable,
     AdapterUnknownOutcome,
     Candle,
@@ -151,6 +152,8 @@ class CcxtAdapterV2:
             if not trade_id:
                 raise ValueError("trade has no id")
             symbol = self._our_symbol(trade.get("symbol"))
+            # An unreadable side is refused here, as a malformed trade, not later as a ledger halt.
+            side = self._side(str(trade.get("side") or "")).upper()
             price = _positive(trade["price"])
             amount = _positive(trade["amount"])
             cost = float(trade.get("cost") or price * amount)
@@ -164,7 +167,7 @@ class CcxtAdapterV2:
                 order_id=str(trade.get("order") or "") or None,
                 client_order_id=client_order_id,
                 symbol=symbol,
-                side=str(trade.get("side") or "").upper(),
+                side=side,
                 price=price,
                 base_units=amount,
                 quote_cost=cost,
@@ -188,7 +191,7 @@ class CcxtAdapterV2:
         fill_units = sum(fill.base_units for fill in fills)
         filled = float(order.get("filled") or 0.0)
         if abs(fill_units - filled) > FILL_SUM_TOLERANCE * max(1.0, filled):
-            raise AdapterError(f"{self.exchange_id} order fills do not add up to its filled size yet")
+            raise AdapterFillsIncomplete(f"{self.exchange_id} order fills do not add up to its filled size yet")
         average = order.get("average")
         if not average and fill_units > 0:
             average = sum(fill.quote_cost for fill in fills) / fill_units
@@ -200,6 +203,15 @@ class CcxtAdapterV2:
             average_price=float(average) if average and filled > 0 else None,
             fills=fills,
         )
+
+    @staticmethod
+    def _since(order: dict[str, Any]) -> int | None:
+        """The order's own time in ms: its trades cannot be older, so the trade read starts there."""
+        timestamp = order.get("timestamp")
+        try:
+            return int(timestamp) if timestamp is not None else None
+        except (TypeError, ValueError):
+            return None
 
     def _order_summary(self, order: dict[str, Any]) -> dict[str, Any]:
         filled = float(order.get("filled") or 0.0)
@@ -298,7 +310,7 @@ class CcxtAdapterV2:
                 raise AdapterError("order response carries no order id")
             # The create responses carry no trades: read the order and its fills back.
             order = await exchange.fetch_order(order_id, market)
-            trades = await exchange.fetch_my_trades(market)
+            trades = await exchange.fetch_my_trades(market, self._since(order))
             return self._order_result(order, trades, client_order_id=client_order_id)
         except Exception as exc:  # noqa: BLE001 - after the send, every failure leaves the outcome unknown
             name = type(exc).__name__
@@ -313,10 +325,12 @@ class CcxtAdapterV2:
         """The order this member sent with client_order_id, or None only when the exchange proves there is none.
 
         Kraken filters on cl_ord_id server-side across open and closed orders, so a miss there is exhaustive and
-        returns None. Coinbase Advanced (ccxt 4.5.95) has no lookup or filter by client order id: this scans one
-        bounded page of the symbol's most recent orders, so a miss there proves nothing and raises
-        AdapterUnavailable ("client_order_id lookup inconclusive"). A caller resolving an unknown outcome then keeps
-        the order unknown and the member halted.
+        returns None. If Kraken lists any order under another client order id, the filter was not applied and
+        nothing is proven: that raises AdapterUnavailable (inconclusive) instead. Coinbase Advanced (ccxt 4.5.95)
+        has no lookup or filter by client order id: this scans one bounded page of the symbol's most recent orders,
+        so a miss there proves nothing and raises AdapterUnavailable ("client_order_id lookup inconclusive"). A
+        caller resolving an unknown outcome then keeps the order unknown and the member halted. The order's trades
+        are read from its own timestamp on.
         """
         if not client_order_id:
             raise ValueError("client_order_id is required")
@@ -326,6 +340,8 @@ class CcxtAdapterV2:
             params = {CLIENT_ORDER_ID_PARAMS["kraken"]: client_order_id}
             orders = await self._call("fetch_open_orders", exchange.fetch_open_orders, market, None, None, params)
             orders += await self._call("fetch_closed_orders", exchange.fetch_closed_orders, market, None, None, params)
+            if any(order.get("clientOrderId") != client_order_id for order in orders):
+                raise AdapterUnavailable(f"{self.exchange_id} {LOOKUP_INCONCLUSIVE_MESSAGE}")
         else:
             orders = await self._call("fetch_orders", exchange.fetch_orders, market)
         found = {str(order.get("id")): order for order in orders if order.get("clientOrderId") == client_order_id}
@@ -335,14 +351,26 @@ class CcxtAdapterV2:
             raise AdapterUnavailable(f"{self.exchange_id} {LOOKUP_INCONCLUSIVE_MESSAGE}")
         if len(found) > 1:
             raise AdapterError(f"{self.exchange_id} lists several orders with one client order id")
-        trades = await self._call("fetch_my_trades", exchange.fetch_my_trades, market)
-        return self._order_result(next(iter(found.values())), trades, client_order_id=client_order_id)
+        order = next(iter(found.values()))
+        trades = await self._call("fetch_my_trades", exchange.fetch_my_trades, market, self._since(order))
+        return self._order_result(order, trades, client_order_id=client_order_id)
 
-    async def fetch_fills(self, order_id: str, symbol: str) -> list[ExchangeFill]:
-        """The order's trades among the account's recent trades in the symbol, under the same trade ids as
-        create_market_order reports, so a fill seen both ways books once."""
-        trades = await self._call("fetch_my_trades", self.exchange.fetch_my_trades, self._ccxt_symbol(symbol))
-        return [self._fill(trade, None) for trade in trades if str(trade.get("order") or "") == str(order_id)]
+    async def fetch_fills(self, order_id: str, symbol: str, *, client_order_id: str, since_ms: int | None = None) -> list[ExchangeFill]:
+        """The order's trades among the account's trades in the symbol since since_ms (default: the order's own time),
+        under the same trade ids as create_market_order reports, so a fill seen both ways books once.
+
+        Every fill carries client_order_id, so an order already booked under a synthetic client_order: id refuses
+        them. The list may still fall short of the order's filled size: a caller booking it checks the total first.
+        """
+        if not client_order_id:
+            raise ValueError("client_order_id is required")
+        market = self._ccxt_symbol(symbol)
+        exchange = self.exchange
+        if since_ms is None:
+            order = await self._call("fetch_order", exchange.fetch_order, order_id, market)
+            since_ms = self._since(order or {})
+        trades = await self._call("fetch_my_trades", exchange.fetch_my_trades, market, since_ms)
+        return [self._fill(trade, client_order_id) for trade in trades if str(trade.get("order") or "") == str(order_id)]
 
     async def cancel_order(self, order_id: str, symbol: str) -> None:
         await self._call("cancel_order", self.exchange.cancel_order, order_id, self._ccxt_symbol(symbol))

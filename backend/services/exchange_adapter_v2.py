@@ -15,6 +15,7 @@ __all__ = [
     "AdapterAuthError",
     "AdapterAuthErrorAfterSend",
     "AdapterError",
+    "AdapterFillsIncomplete",
     "AdapterUnavailable",
     "AdapterUnknownOutcome",
     "Candle",
@@ -85,6 +86,13 @@ class AdapterUnavailable(AdapterError):
     """The exchange could not be reached or answered: timeout, 5xx, maintenance or rate limit. Nothing was sent."""
 
 
+class AdapterFillsIncomplete(AdapterError):
+    """The trades the exchange listed for an order do not add up to its filled size (a missed page, or a lag).
+
+    Nothing may be booked from them: a caller resolving the order leaves it unresolved and retries later.
+    """
+
+
 class AdapterUnknownOutcome(AdapterError):
     """An order request was sent and its result is unknown. Never retry it blind: look it up by client order id."""
 
@@ -119,7 +127,13 @@ class ExchangeAdapter(Protocol):
 
     async def fetch_order_by_client_id(self, client_order_id: str, symbol: str) -> OrderResult | None: ...
 
-    async def fetch_fills(self, order_id: str, symbol: str) -> list[ExchangeFill]: ...
+    async def fetch_fills(self, order_id: str, symbol: str, *, client_order_id: str, since_ms: int | None = None) -> list[ExchangeFill]:
+        """The order's trades, each stamped with client_order_id so the recorder's one-trade-id-source guard sees them.
+
+        since_ms bounds the trade read (default: the order's own timestamp). A caller booking them checks their
+        base total against the order's filled size first.
+        """
+        ...
 
     async def cancel_order(self, order_id: str, symbol: str) -> None: ...
 

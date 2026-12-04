@@ -7,7 +7,7 @@ from urllib.parse import urlparse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from services.client_ip_v2 import parse_trusted_proxies
-from services.env_numbers_v2 import env_number
+from services.env_numbers_v2 import LIVE_ORDER_TIMEOUT_MAX_SECONDS, env_number
 from services.market_data_service import resolve_market_data_source
 
 logger = logging.getLogger(__name__)
@@ -135,7 +135,7 @@ class SettingsV2(BaseModel):
     sim_spread_bps: float = Field(default=2.0, ge=0, le=100)
     paper_extra_slippage_bps: float = Field(default=0.0, ge=0, le=100)
     paper_fallback_spread_bps: float = Field(default=2.0, ge=0, le=100)
-    live_order_timeout_seconds: float = Field(default=10.0, ge=1, le=60)
+    live_order_timeout_seconds: float = Field(default=10.0, ge=1, le=LIVE_ORDER_TIMEOUT_MAX_SECONDS)
     risk_metrics_retention_days: int = Field(default=30, ge=1, le=3650)
     # Operator caps on the cumulative live limits (services/live_limits_v2.py).
     live_max_daily_loss_usd: float = Field(default=10.0, ge=0.01, le=10000)

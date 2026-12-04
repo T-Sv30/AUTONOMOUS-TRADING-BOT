@@ -1,7 +1,7 @@
 import hashlib
 import logging
 import os
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -345,8 +345,11 @@ class PaperExecutionAdapterV2:
     async def fetch_order_by_client_id(self, client_order_id: str, symbol: str) -> OrderResult | None:
         return self._orders.get(client_order_id)
 
-    async def fetch_fills(self, order_id: str, symbol: str) -> list[ExchangeFill]:
-        return next((list(order.fills) for order in self._orders.values() if order.order_id == order_id), [])
+    async def fetch_fills(self, order_id: str, symbol: str, *, client_order_id: str, since_ms: int | None = None) -> list[ExchangeFill]:
+        if not client_order_id:
+            raise ValueError("client_order_id is required")
+        fills = next((list(order.fills) for order in self._orders.values() if order.order_id == order_id), [])
+        return [replace(fill, client_order_id=client_order_id) for fill in fills]
 
     async def cancel_order(self, order_id: str, symbol: str) -> None:
         """Nothing to cancel: paper market orders never rest."""
