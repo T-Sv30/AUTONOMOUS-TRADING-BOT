@@ -137,6 +137,10 @@ class MongoIndexServiceV2:
         await create(self.db.risk_settings_history, [("user_id", 1), ("at", -1)], name="risk_history_user_at")
         await create(self.db.rate_limits, [("expires_at", 1)], expireAfterSeconds=0, name="rate_limits_expiry_ttl")
         await create(self.db.exchange_credentials, [("status", 1), ("created_at", 1)], name="exchange_credentials_status_created")
+        # The worker's re-check sweep: active keys whose last check is older than the interval.
+        await create(self.db.exchange_credentials, [("status", 1), ("checked_at", 1)], name="exchange_credentials_status_checked")
+        await create(self.db.credential_checks, [("credential_id", 1), ("checked_at", -1)], name="credential_checks_credential_checked")
+        await create(self.db.credential_checks, [("user_id", 1), ("checked_at", -1)], name="credential_checks_user_checked")
         await create(self.db.auth_failures, [("email", 1), ("created_at", -1)], name="auth_failures_email_created")
         await drop(self.db.auth_failures, "auth_failures_ttl")
         await create(self.db.auth_failures, [("created_at_ts", 1)], expireAfterSeconds=3600, name="auth_failures_ttl_ts")
