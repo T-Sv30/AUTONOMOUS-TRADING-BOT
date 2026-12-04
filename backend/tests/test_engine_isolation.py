@@ -193,7 +193,10 @@ async def test_halt_on_a_leaves_b_running(monkeypatch, caplog):
 
 async def test_kill_switch_stops_both(monkeypatch, caplog):
     """The kill switch every member's orders obey: the global halt (POST /api/ops/emergency-halt with scope global),
-    read through the same LivePreSubmitSafetyServiceV2.halt_record the live pre-submit check uses."""
+    read through the same LivePreSubmitSafetyServiceV2.halt_record the live pre-submit check uses.
+
+    COINBASE_LIVE_ORDER_KILL_SWITCH is not this switch: it is the live Coinbase adapter's own last-line guard, on by
+    default (and in CI), and no paper order goes through that adapter."""
     caplog.set_level(logging.INFO)
     db, manager = await two_members(monkeypatch)
     await LivePreSubmitSafetyServiceV2(db).create_halt(user_id=None, scope="global", reason="ops kill switch", created_by="admin-1")
