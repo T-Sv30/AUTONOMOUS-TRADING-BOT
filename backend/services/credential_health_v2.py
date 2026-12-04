@@ -14,10 +14,10 @@ key filters on status "active"), and an operator can still undo a false suspensi
 
 Breaker (common-mode faults: a worker clock behind by about two minutes makes every Coinbase JWT fail; an exchange
 auth outage answers 401 to everyone): within BREAKER_WINDOW_SECONDS on one exchange, once auth-type suspensions
-("invalid" or "no_trade" found by a check or an order) reach BREAKER_MIN_MEMBERS distinct members and at least
-BREAKER_MIN_SHARE of the credentials checked there, every further auth-type finding on that exchange is recorded as
-"unavailable" (check_failures + 1, no suspension) and every admin gets one critical alert per hour. "can_withdraw"
-is never held. The window is counted from credential_checks.
+("invalid" or "no_trade" found by a check or an order) reach BREAKER_MIN_MEMBERS distinct members, and members
+with an auth-type finding (suspended or held) are at least BREAKER_MIN_SHARE of the members checked there, every
+further auth-type finding on that exchange is recorded as "unavailable" with held_finding set (check_failures + 1,
+no suspension) and every admin gets one critical alert per hour. "can_withdraw" is never held. The window is counted from credential_checks.
 
 Key material: a credential is opened only by re-reading it with its id, its owner and status "active". The plaintext
 lives in a local dict for one check and is cleared after it. Nothing written to Mongo, alerts or logs holds the key,
@@ -214,17 +214,24 @@ class CredentialHealthV2:
         return HealthResult(OK, record["id"], 0)
 
     async def _breaker_count(self, exchange: str, now: datetime) -> int | None:
-        """The number of members with an auth-type suspension on this exchange in the window, if the breaker is open."""
+        """The number of members with an auth-type suspension on this exchange in the window, if the breaker is open.
+
+        Open when auth-type suspensions come from BREAKER_MIN_MEMBERS distinct members, and members with an auth-type
+        finding (suspended, or held by this breaker: held_finding) are at least BREAKER_MIN_SHARE of the distinct
+        members checked on this exchange in the window. A held finding keeps its auth-type identity here, so holding
+        keys never dilutes the share; an ordinary unavailable check (timeout, 5xx) does.
+        """
         cutoff = _iso(now - timedelta(seconds=BREAKER_WINDOW_SECONDS))
         checks = await self.db.credential_checks.find(
-            {"exchange": exchange, "checked_at": {"$gte": cutoff}}, {"_id": 0, "credential_id": 1, "user_id": 1, "outcome": 1, "source": 1}
+            {"exchange": exchange, "checked_at": {"$gte": cutoff}},
+            {"_id": 0, "user_id": 1, "outcome": 1, "source": 1, "held_finding": 1},
         ).to_list(None)
-        checked = {check["credential_id"] for check in checks}
-        refused = [check for check in checks if check.get("outcome") in AUTH_FINDINGS and check.get("source") in AUTH_FINDING_SOURCES]
-        members = {check["user_id"] for check in refused}
-        credentials = {check["credential_id"] for check in refused}
-        if len(members) >= BREAKER_MIN_MEMBERS and checked and len(credentials) >= BREAKER_MIN_SHARE * len(checked):
-            return len(members)
+        checked = {check["user_id"] for check in checks}
+        suspended = {check["user_id"] for check in checks if check.get("outcome") in AUTH_FINDINGS and check.get("source") in AUTH_FINDING_SOURCES}
+        held = {check["user_id"] for check in checks if check.get("held_finding") in AUTH_FINDINGS}
+        refused = suspended | held
+        if len(suspended) >= BREAKER_MIN_MEMBERS and checked and len(refused) >= BREAKER_MIN_SHARE * len(checked):
+            return len(suspended)
         return None
 
     async def _hold_if_breaker_open(self, record: dict[str, Any], finding: str, now: datetime, *, error: str | None, source: str) -> HealthResult | None:
