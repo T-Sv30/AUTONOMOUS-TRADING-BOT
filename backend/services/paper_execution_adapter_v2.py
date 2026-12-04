@@ -6,6 +6,8 @@ from datetime import UTC, datetime
 from typing import Any
 
 from services.env_numbers_v2 import env_number
+from services.exchange_adapter_v2 import AdapterUnavailable, Candle, ExchangeFill, OrderResult, Ticker
+from services.live_fill_recorder_v2 import symbol_currencies
 from services.market_data_service import MarketDataService, MarketDataUnavailable
 
 logger = logging.getLogger(__name__)
@@ -33,14 +35,20 @@ class PaperExecutionAdapterV2:
     access. It uses MarketDataService for the quote, fills buys at the ask and
     sells at the bid (plus optional extra slippage), applies fees, enforces min-size/precision constraints, and can
     deterministically partial-fill larger paper orders.
+
+    It implements ExchangeAdapter (services.exchange_adapter_v2) on top of place_market_buy and
+    place_market_sell. Paper market orders never rest: a partial fill's unfilled rest is dropped at once.
     """
 
     SUPPORTED_SYMBOLS = {"BTC-USD", "ETH-USD"}
+    adapter_name = "paper_v2"
 
     def __init__(self, market_data: MarketDataService | None = None, config: PaperExecutionConfig | None = None):
         self._owns_market_data = market_data is None
         self.market_data = market_data or MarketDataService()
         self.config = config or self.from_env()
+        # Orders this adapter placed through create_market_order, by client order id, for its life only.
+        self._orders: dict[str, OrderResult] = {}
 
     async def close(self) -> None:
         """Close the market data session, but only if this adapter created it."""
@@ -242,3 +250,104 @@ class PaperExecutionAdapterV2:
                 self._event(status, f"paper market sell {status}"),
             ],
         }
+
+    # -- ExchangeAdapter ------------------------------------------------------------------------------------
+
+    async def fetch_ticker(self, symbol: str) -> Ticker:
+        try:
+            quote = await self._reference_quote(symbol)
+        except MarketDataUnavailable as exc:
+            raise AdapterUnavailable(f"paper fetch_ticker failed: {type(exc).__name__}", error_class=type(exc).__name__) from None
+        return Ticker(bid=quote["bid"], ask=quote["ask"], last=quote["price"], at=self.utc_now())
+
+    async def fetch_candles(self, symbol: str, timeframe: str, limit: int) -> list[Candle]:
+        try:
+            candles = await self.market_data.get_candles(symbol, timeframe=timeframe, periods=limit)
+        except MarketDataUnavailable as exc:
+            raise AdapterUnavailable(f"paper fetch_candles failed: {type(exc).__name__}", error_class=type(exc).__name__) from None
+        return [
+            Candle(
+                at=str(candle["open_time"]),
+                open=float(candle["open"]),
+                high=float(candle["high"]),
+                low=float(candle["low"]),
+                close=float(candle["close"]),
+                volume=float(candle.get("volume") or 0.0),
+            )
+            for candle in candles
+        ]
+
+    async def fetch_balances(self) -> dict[str, float]:
+        """Always empty: the paper adapter holds no balances. Paper cash and positions live in the paper ledger book."""
+        return {}
+
+    async def fetch_open_orders(self, symbol: str | None = None) -> list[dict]:
+        """Always empty: paper market orders never rest."""
+        return []
+
+    async def create_market_order(
+        self,
+        symbol: str,
+        side: str,
+        *,
+        quote_usd: float | None = None,
+        base_units: float | None = None,
+        client_order_id: str,
+    ) -> OrderResult:
+        """A paper market order: buys are sized in quote_usd, sells in base_units."""
+        if not client_order_id:
+            raise ValueError("client_order_id is required")
+        normalized_side = str(side or "").upper()
+        if normalized_side == "BUY":
+            if quote_usd is None or base_units is not None:
+                raise ValueError("a paper buy is sized in quote_usd only")
+            raw = await self.place_market_buy(symbol, quote_usd, client_order_id=client_order_id)
+        elif normalized_side == "SELL":
+            if base_units is None or quote_usd is not None:
+                raise ValueError("a paper sell is sized in base_units only")
+            raw = await self.place_market_sell(symbol, base_units, client_order_id=client_order_id)
+        else:
+            raise ValueError("side must be buy or sell")
+        result = self._order_result(raw, symbol=symbol, side=normalized_side)
+        self._orders[client_order_id] = result
+        return result
+
+    def _order_result(self, raw: dict[str, Any], *, symbol: str, side: str) -> OrderResult:
+        filled = float(raw.get("base_units") or 0.0) if raw.get("success") else 0.0
+        price = float(raw.get("filled_price") or 0.0)
+        fills = []
+        if filled > 0:
+            fills.append(
+                ExchangeFill(
+                    exchange=self.adapter_name,
+                    trade_id=f"paper:{raw['order_id']}",
+                    order_id=raw["order_id"],
+                    client_order_id=raw.get("client_order_id"),
+                    symbol=symbol,
+                    side=side,
+                    price=price,
+                    base_units=filled,
+                    quote_cost=round(price * filled, self.config.quote_precision),
+                    fee_amount=float(raw.get("fee_usd") or 0.0),
+                    fee_currency=symbol_currencies(symbol)[1],
+                    filled_at=raw["lifecycle_events"][-1]["timestamp"],
+                )
+            )
+        return OrderResult(
+            order_id=raw["order_id"],
+            client_order_id=raw.get("client_order_id"),
+            status=raw["status"],
+            filled_base=filled,
+            average_price=price if filled > 0 else None,
+            fills=fills,
+        )
+
+    async def fetch_order_by_client_id(self, client_order_id: str, symbol: str) -> OrderResult | None:
+        return self._orders.get(client_order_id)
+
+    async def fetch_fills(self, order_id: str, symbol: str) -> list[ExchangeFill]:
+        return next((list(order.fills) for order in self._orders.values() if order.order_id == order_id), [])
+
+    async def cancel_order(self, order_id: str, symbol: str) -> None:
+        """Nothing to cancel: paper market orders never rest."""
+        return None
