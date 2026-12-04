@@ -621,3 +621,100 @@ async def test_the_worker_resolves_every_five_minutes_and_a_failed_pass_never_st
     assert RESOLVE_INTERVAL_SECONDS == 300
     assert inspect.signature(worker.run_unknown_order_resolver).parameters["interval"].default == RESOLVE_INTERVAL_SECONDS
     assert LEAK not in caplog.text
+
+
+# -- M3 task 8 carry-overs from the task 7 review ------------------------------------------------------------------
+
+INCONCLUSIVE_ALERT = "live_order_unknown_lookup_inconclusive"
+
+
+def test_ccxt_exchanges_get_an_explicit_ten_second_timeout():
+    configs: list[dict] = []
+
+    def factory(ccxt_id, config):
+        configs.append(config)
+        return FakeCcxtExchange(ccxt_id, config, {})
+
+    for exchange_id in ("kraken", "coinbase_advanced"):
+        CcxtAdapterV2(exchange_id, API_KEY, API_SECRET, exchange_factory=factory)
+
+    assert [config["timeout"] for config in configs] == [10000, 10000]
+
+
+class SlowLookupLoader(SpyLoader):
+    """A SpyLoader whose adapters take far longer to look an order up than the resolver's budget."""
+
+    async def adapter_for(self, user_id: str, exchange: str):
+        adapter = await super().adapter_for(user_id, exchange)
+
+        async def slow_lookup(client_order_id, symbol):
+            await asyncio.sleep(10)
+            raise AssertionError("the lookup was not bounded")
+
+        adapter.fetch_order_by_client_id = slow_lookup
+        return adapter
+
+
+@pytest.mark.asyncio
+async def test_a_lookup_over_the_budget_leaves_the_order_unknown_and_releases_the_lock(monkeypatch, caplog):
+    import services.live_trading_service_v2 as live_module
+    from services.live_limits_v2 import LIMITS_LOCK_TTL_SECONDS, LiveLimitsServiceV2
+
+    caplog.set_level(logging.DEBUG)
+    assert live_module.RESOLVE_LOOKUP_BUDGET_SECONDS == 45
+    assert live_module.RESOLVE_LOOKUP_BUDGET_SECONDS < LIMITS_LOCK_TTL_SECONDS
+    monkeypatch.setattr(live_module, "RESOLVE_LOOKUP_BUDGET_SECONDS", 0.05)
+    db = await fresh_db()
+    order_id = await seed_unknown(db, user_id="member-a", client_order_id=KRAKEN_CLIENT_ID)
+    loader = SlowLookupLoader({("member-a", "kraken"): "kraken_market_buy"})
+    resolver = UnknownOrderResolverV2(db, operator_service(db)[0], loader)
+
+    results = await asyncio.wait_for(resolver.resolve_all(later(16)), timeout=5)
+
+    assert [(result["status"], result["resolution"]) for result in results] == [("submit_unknown", "lookup_timeout")], results
+    assert await state_of(db, order_id) == "submit_unknown"  # never failed, never re-submitted
+    assert len(active_halts(db, "member-a")) == 1
+    assert live_entries(db) == []
+    assert loader.created == []
+    assert all(fake.closed for fake in loader.exchanges)
+    assert db.execution_locks.docs == []
+    lock = await LiveLimitsServiceV2(db, bid_for=None).acquire_lock("member-a")
+    assert lock["acquired"] is True  # the next order or pass gets the member's lock at once
+    assert any(audit.get("status") == "resolve_lookup_failed" and audit.get("error", "").startswith("TimeoutError") for audit in db.live_order_audits.docs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("member", "exchange", "client_order_id", "fixture", "failures"),
+    [
+        # Coinbase Advanced cannot prove a miss: the lookup stays inconclusive however often it runs.
+        ("member-b", "coinbase_advanced", "m3-coinbase-not-listed", "coinbase_market_buy", None),
+        ("member-a", "kraken", KRAKEN_CLIENT_ID, "kraken_market_buy", {"fetch_open_orders": ccxt.NetworkError(f"connection reset {LEAK}")}),
+    ],
+    ids=["coinbase_inconclusive", "kraken_unavailable"],
+)
+async def test_an_inconclusive_lookup_past_fifteen_minutes_alerts_the_member_and_admins_hourly(caplog, member, exchange, client_order_id, fixture, failures):
+    caplog.set_level(logging.DEBUG)
+    db = await fresh_db()
+    order_id = await seed_unknown(db, user_id=member, client_order_id=client_order_id, exchange=exchange)
+    loader = SpyLoader({(member, exchange): fixture}, failures={(member, exchange): failures} if failures else None)
+    resolver = UnknownOrderResolverV2(db, operator_service(db)[0], loader)
+
+    early = await resolver.resolve_all(later(5))
+
+    assert [result["resolution"] for result in early] == ["lookup_failed"]
+    assert alerts_of(db, INCONCLUSIVE_ALERT) == []
+
+    first = await resolver.resolve_all(later(16))
+    second = await resolver.resolve_all(later(20))
+
+    for results in (first, second):
+        assert [(result["status"], result["resolution"]) for result in results] == [("submit_unknown", "lookup_failed")]
+    assert await state_of(db, order_id) == "submit_unknown"
+    alerts = alerts_of(db, INCONCLUSIVE_ALERT)
+    assert sorted(alert["user_id"] for alert in alerts) == sorted([member, ADMIN])
+    assert {alert["severity"] for alert in alerts} == {"critical"}
+    assert {alert["count"] for alert in alerts} == {2}  # deduplicated within the hour
+    assert all(alert["context"] == {"live_order_id": order_id} for alert in alerts)  # the order id only
+    assert all(order_id in alert["message"] for alert in alerts)
+    assert_no_leak(db, early, first, second, caplog=caplog)
