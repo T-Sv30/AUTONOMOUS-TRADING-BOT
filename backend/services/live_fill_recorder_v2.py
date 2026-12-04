@@ -4,6 +4,9 @@ from typing import Any, Literal
 from services.ledger_service_v2 import LIVE_BOOK, LedgerServiceV2
 
 UNITS_TOLERANCE = 1e-12
+# Trade ids the live service makes up for an order whose exchange reports no per-trade id
+# (LiveTradingServiceV2.exchange_fill_from_order). Each one books the order's whole cumulative fill.
+SYNTHETIC_TRADE_ID_PREFIXES = ("order:", "client_order:")
 
 
 class LiveLedgerError(RuntimeError):
@@ -26,6 +29,10 @@ class ExchangeFill:
     fee_amount: float
     fee_currency: str
     filled_at: str
+
+
+def is_synthetic_trade_id(trade_id: str | None) -> bool:
+    return str(trade_id or "").startswith(SYNTHETIC_TRADE_ID_PREFIXES)
 
 
 def symbol_currencies(symbol: str) -> tuple[str, str]:
@@ -88,13 +95,37 @@ class LiveFillRecorderV2:
         if fill.fee_amount < 0:
             raise LiveLedgerError(f"trade {fill.trade_id} has a negative fee")
 
+    async def _check_one_trade_id_source(self, user_id: str, fill: ExchangeFill) -> None:
+        """Refuse a second trade-id source for one order.
+
+        A synthetic trade id books the order's whole cumulative fill; real trade ids book it trade by trade. The
+        unique index keys on the trade id, so an order booked once each way would count its fill twice. An order
+        (same member and exchange, same exchange or client order id) already booked under a synthetic id takes no
+        other id, and one booked under real ids takes no synthetic id. Several real trades of one order are fine.
+        """
+        same_order = []
+        if fill.order_id:
+            same_order.append({"order_id": fill.order_id})
+        if fill.client_order_id:
+            same_order.append({"client_order_id": fill.client_order_id})
+        if not same_order:
+            return
+        query = {"user_id": user_id, "book": LIVE_BOOK, "exchange": fill.exchange, "$or": same_order}
+        booked = await self.db.ledger_entries.find(query, {"_id": 0, "trade_id": 1}).to_list(None)
+        for entry in booked:
+            other = entry.get("trade_id")
+            if other != fill.trade_id and (is_synthetic_trade_id(other) or is_synthetic_trade_id(fill.trade_id)):
+                raise LiveLedgerError(f"order of trade {fill.trade_id} is already booked under trade {other}; one trade-id source per order")
+
     async def record(self, user_id: str, fill: ExchangeFill, live_order_id: str | None) -> list[dict[str, Any]] | None:
         """Write one exchange trade into the live book.
 
         Returns the entries this call wrote, or None when every entry of the trade was already there.
         A retry after a crash between inserts writes only the missing entries.
+        Raises LiveLedgerError when the trade's order is already booked under another trade-id source.
         """
         self._validate(fill)
+        await self._check_one_trade_id_source(user_id, fill)
         fee = round(self.fee_in_usd(fill), 8)
         fee_units = self.fee_in_base_units(fill)
         order = {

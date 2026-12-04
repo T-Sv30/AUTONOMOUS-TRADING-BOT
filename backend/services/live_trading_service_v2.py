@@ -30,6 +30,13 @@ logger = logging.getLogger(__name__)
 # Statuses after which an order's cumulative fill no longer changes.
 FINAL_FILL_STATUSES = ("filled", "canceled")
 LIVE_LEDGER_ERROR_MESSAGE = "live fill could not be booked"
+# Exchange errors are stored as "<exception class>: <fixed message>" (the M-3 rule): their raw text may carry
+# request URLs, response bodies or credentials, so it goes to logger.exception only, never to Mongo, audits,
+# alerts or responses.
+SUBMIT_UNKNOWN_MESSAGE = "live order outcome unknown after send"
+SUBMIT_REJECTED_MESSAGE = "live order rejected by the exchange"
+SUBMIT_ADAPTER_ERROR_MESSAGE = "live order adapter error"
+RESOLVE_LOOKUP_FAILED_MESSAGE = "order lookup by client order id failed"
 
 
 class LiveTradingServiceV2:
@@ -387,25 +394,29 @@ class LiveTradingServiceV2:
                     dry_run=dry_run,
                 )
         except CoinbaseLiveOrderUnknownOutcome as exc:
+            logger.exception("live order %s outcome unknown after send", live_order_id)
             return await self._record_unknown_outcome(
                 user_id=user_id,
                 live_order_id=live_order_id,
                 client_order_id=client_order_id,
                 audit=audit,
-                error=str(exc),
+                error=f"{type(exc).__name__}: {SUBMIT_UNKNOWN_MESSAGE}",
             )
         except CoinbaseLiveExecutionError as exc:
+            logger.exception("live order %s failed at the adapter", live_order_id)
             if exc.status is not None and 400 <= exc.status < 500:
-                await self.lifecycle.rejected(live_order_id, str(exc))
+                error = f"{type(exc).__name__}: {SUBMIT_REJECTED_MESSAGE} (HTTP {exc.status})"
+                await self.lifecycle.rejected(live_order_id, error)
                 status = "rejected"
             else:
-                await self.lifecycle.adapter_error(live_order_id, str(exc))
+                error = f"{type(exc).__name__}: {SUBMIT_ADAPTER_ERROR_MESSAGE}"
+                await self.lifecycle.adapter_error(live_order_id, error)
                 status = "adapter_error"
             await self._audit(
                 {
                     **audit,
                     "status": status,
-                    "error": str(exc),
+                    "error": error,
                 }
             )
             raise
@@ -608,10 +619,12 @@ class LiveTradingServiceV2:
         base_audit = {"user_id": user_id, "live_order_id": live_order_id, "client_order_id": client_order_id}
         try:
             exchange_order = await self.adapter.get_order_by_client_oid(client_order_id)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - any lookup failure leaves the outcome unknown
             # The outcome is still unknown: keep the state and the halt.
-            await self._audit({**base_audit, "status": "resolve_lookup_failed", "error": str(exc)})
-            return {"success": False, "status": "submit_unknown", "live_order_id": live_order_id, "resolution": "lookup_failed", "error": str(exc)}
+            logger.exception("order lookup for unknown live order %s failed", live_order_id)
+            error = f"{type(exc).__name__}: {RESOLVE_LOOKUP_FAILED_MESSAGE}"
+            await self._audit({**base_audit, "status": "resolve_lookup_failed", "error": error})
+            return {"success": False, "status": "submit_unknown", "live_order_id": live_order_id, "resolution": "lookup_failed", "error": error}
 
         reconciliation_requirement = None
         live_ledger = None
