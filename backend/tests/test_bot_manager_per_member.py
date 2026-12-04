@@ -68,6 +68,9 @@ class RecordingHeartbeat:
         self.beats: list[float] = []
         self.statuses: list[str] = []
         self.fail_error_beat = False
+        self.fail_teardown = False  # mark_lifecycle, mark_stopped and the release calls raise, as with Mongo down
+        self.lifecycle: list[str] = []
+        self.release_all_calls = 0
 
     async def beat(self, *args, **kwargs):
         self.beats.append(time.monotonic())
@@ -86,12 +89,30 @@ class RecordingHeartbeat:
         self.acquired.append(user_id)
         return True
 
+    def _teardown_call(self):
+        if self.fail_teardown:
+            raise RuntimeError("mongo is down")
+
     async def release_bot_ownership(self, user_id):
+        self._teardown_call()
         self.released.append(user_id)
         return True
 
     async def release_all_owned_bots(self):
+        self.release_all_calls += 1
+        self._teardown_call()
         return 0
+
+    async def mark_lifecycle(self, *, role, status, active_bots=None, metadata=None):
+        if status != "starting":
+            self._teardown_call()
+        self.lifecycle.append(status)
+        return {}
+
+    async def mark_stopped(self, *, role, metadata=None):
+        self._teardown_call()
+        self.lifecycle.append("stopped")
+        return {}
 
     def __getattr__(self, name):
         async def call(*args, **kwargs):
@@ -499,6 +520,22 @@ async def test_a_dead_manager_loop_takes_its_keepalive_with_it():
         raise RuntimeError("mongo is down")
 
     manager.suspended_user_ids = mongo_down
+    # Two running bots; m1's engine also fails to stop. Re-review N2: the teardown must still stop both.
+    stops: list[str] = []
+
+    class StoppingEngine:
+        def __init__(self, user_id, fails):
+            self.user_id, self.fails = user_id, fails
+
+        async def stop(self):
+            stops.append(self.user_id)
+            if self.fails:
+                raise RuntimeError(LEAKY_TEXT)
+
+    bot_tasks = {member: asyncio.create_task(asyncio.Event().wait()) for member in ("m1", "m2")}
+    manager.active_bots.update(bot_tasks)
+    manager.bot_engines.update({"m1": StoppingEngine("m1", True), "m2": StoppingEngine("m2", False)})
+    heartbeat.fail_teardown = True
     try:
         with pytest.raises(RuntimeError):
             await asyncio.wait_for(manager.start_manager(), timeout=10)
@@ -507,6 +544,16 @@ async def test_a_dead_manager_loop_takes_its_keepalive_with_it():
         await asyncio.sleep(0.1)
         assert len(heartbeat.renewals) == renewed  # nobody renews the leases of an unsupervised worker
         assert heartbeat.statuses[-1] != "running"
+        # With Mongo down, every bot task is still cancelled and every engine still stopped.
+        assert all(task.cancelled() for task in bot_tasks.values())
+        assert stops == ["m1", "m2"]
+        assert manager.active_bots == {} and manager.bot_engines == {}
+
+        # Mongo is back: a later shutdown is not blocked by the failed one and finishes the release.
+        heartbeat.fail_teardown = False
+        await manager.stop_manager()
+        assert heartbeat.release_all_calls == 2
+        assert heartbeat.lifecycle[-1] == "stopped"
     finally:
         manager.running = False
         for task in keepalive_tasks():
