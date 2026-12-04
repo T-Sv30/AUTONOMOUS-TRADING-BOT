@@ -4,6 +4,7 @@ from urllib.parse import parse_qs
 
 import pytest
 
+import services.exchange_key_permissions_v2 as permissions_module
 from services.exchange_key_permissions_v2 import (
     KRAKEN_WITHDRAW_PERMISSIONS,
     KeyCheckError,
@@ -157,3 +158,60 @@ async def test_invalid_base64_secret_is_refused_before_any_request(secret):
     assert calls == []
     assert secret not in str(info.value) or secret == ""
     assert info.value.__cause__ is None
+
+
+# M3 task 5: a failure is either the key's own fault (KeyRejected) or the exchange's (KeyCheckUnavailable).
+# Both stay KeyCheckError subclasses, so M2's connect path is unchanged.
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"body": {"error": ["EAPI:Invalid key"], "result": {}}},
+        {"body": {"error": ["EAPI:Invalid signature"]}},
+        {"body": {"error": ["EGeneral:Permission denied"]}},
+        {"body": {"error": ["EGeneral:Something new"]}},
+        {"body": {"error": ["EService:Unavailable", "EAPI:Invalid key"]}},
+        {"status": 401, "body": {}},
+        {"status": 403, "body": {}},
+    ],
+)
+async def test_kraken_key_fault_raises_key_rejected(kwargs):
+    with pytest.raises(permissions_module.KeyRejected) as info:
+        await run(**kwargs)
+    assert isinstance(info.value, KeyCheckError)
+    assert not isinstance(info.value, permissions_module.KeyCheckUnavailable)
+    assert SECRET not in str(info.value) and API_KEY not in str(info.value)
+    assert "EAPI" not in str(info.value) and "EGeneral" not in str(info.value)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"raises": TimeoutError()},
+        {"status": 500, "body": {"error": []}},
+        {"status": 502, "body": None},
+        {"status": 429, "body": {}},
+        {"body": {"error": ["EAPI:Rate limit exceeded"]}},
+        {"body": {"error": ["EService:Unavailable"]}},
+        {"body": {"error": ["EService:Busy"]}},
+        {"body": {"error": ["EGeneral:Temporary lockout"]}},
+        {"body": {"error": ["EGeneral:Internal error"]}},
+        {"body": {"error": ["EAPI:Invalid nonce"]}},
+        {"body": ValueError(SECRET)},
+        {"body": ["not", "a", "dict"]},
+        {"body": {"error": [], "result": "nope"}},
+    ],
+)
+async def test_kraken_exchange_fault_raises_key_check_unavailable(kwargs):
+    with pytest.raises(permissions_module.KeyCheckUnavailable) as info:
+        await run(**kwargs)
+    assert isinstance(info.value, KeyCheckError)
+    assert not isinstance(info.value, permissions_module.KeyRejected)
+    assert SECRET not in str(info.value) and API_KEY not in str(info.value)
+    assert info.value.__cause__ is None and info.value.__suppress_context__
+
+
+async def test_kraken_bad_secret_encoding_is_rejected():
+    checker = KrakenKeyChecker(session_factory=make_factory([], 200, _fixture("withdraw")))
+    with pytest.raises(permissions_module.KeyRejected):
+        await checker.check(API_KEY, "not base64!")
