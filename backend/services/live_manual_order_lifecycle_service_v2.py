@@ -34,9 +34,22 @@ class LiveManualOrderLifecycleServiceV2:
         return float(user_config.get("live_max_order_notional_usd") or user_config.get("max_live_order_notional_usd") or 10.0)
 
     async def begin(
-        self, *, user_id: str, symbol: str, side: str, notional_usd: float, base_units: float | None, client_order_id: str, dry_run: bool = False
+        self,
+        *,
+        user_id: str,
+        symbol: str,
+        side: str,
+        notional_usd: float,
+        base_units: float | None,
+        client_order_id: str,
+        dry_run: bool = False,
+        exchange: str | None = None,
     ) -> dict[str, Any]:
         # dry_run is recorded so the orders-per-day limit leaves previews out; an order without it counts as live.
+        # exchange is the name of the adapter that places the order: an unknown outcome is resolved through it.
+        metadata: dict[str, Any] = {"dry_run": bool(dry_run)}
+        if exchange:
+            metadata["exchange"] = exchange
         return await self.states.create_order(
             user_id=user_id,
             symbol=symbol,
@@ -44,7 +57,7 @@ class LiveManualOrderLifecycleServiceV2:
             notional_usd=notional_usd,
             base_units=base_units,
             client_order_id=client_order_id,
-            metadata={"dry_run": bool(dry_run)},
+            metadata=metadata,
         )
 
     async def gate_checked(self, live_order_id: str, gate: dict[str, Any]) -> dict[str, Any]:

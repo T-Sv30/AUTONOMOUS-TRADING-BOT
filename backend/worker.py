@@ -7,11 +7,14 @@ from app_state import client, db
 from runtime_config import RUNTIME_ROLE, RuntimeRole
 from services.bot_manager import BotManager
 from services.credential_health_v2 import DUE_SWEEP_SECONDS, CredentialHealthV2
+from services.credential_loader_v2 import CredentialLoaderV2
 from services.credential_sweep_v2 import CredentialSweepV2
 from services.credential_vault_v2 import opener_from_settings
 from services.exchange_credential_service_v2 import SUPPORTED_EXCHANGES
+from services.live_trading_service_v2 import LiveTradingServiceV2
 from services.settings_v2 import SETTINGS
 from services.structured_logging import configure_logging, log_event
+from services.unknown_order_resolver_v2 import RESOLVE_INTERVAL_SECONDS, UnknownOrderResolverV2
 
 configure_logging()
 logger = logging.getLogger(__name__)
@@ -36,6 +39,38 @@ async def run_credential_health(health: CredentialHealthV2, stop_requested) -> N
         except Exception as exc:
             log_event(logger, logging.ERROR, "credential_health_sweep_failed", error=exc.__class__.__name__)
         await asyncio.sleep(DUE_SWEEP_SECONDS)
+
+
+def build_unknown_order_resolver(database) -> UnknownOrderResolverV2:
+    """The unknown-order resolver. Without the credential private key it resolves operator orders only, and leaves
+    orders placed with a member's key unknown, with an alert."""
+    opener = opener_from_settings(SETTINGS)
+    loader = CredentialLoaderV2(database, opener) if opener is not None else None
+    return UnknownOrderResolverV2(database, LiveTradingServiceV2(database), loader)
+
+
+async def resolve_unknown_orders_once(resolver: UnknownOrderResolverV2) -> None:
+    """One pass over the submit_unknown orders. A failed pass is logged by class name, never raised: an order left
+    unknown keeps blocking its member's live orders anyway."""
+    try:
+        results = await resolver.resolve_all(datetime.now(UTC))
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        log_event(logger, logging.ERROR, "unknown_order_resolve_failed", error=exc.__class__.__name__)
+        return
+    if results:
+        unresolved = sum(1 for result in results if result.get("status") == "submit_unknown")
+        log_event(logger, logging.INFO, "unknown_orders_checked", checked=len(results), unresolved=unresolved)
+
+
+async def run_unknown_order_resolver(resolver: UnknownOrderResolverV2, stop_requested, interval: float = RESOLVE_INTERVAL_SECONDS) -> None:
+    """Resolve again every interval (5 minutes) after the startup pass."""
+    while not stop_requested():
+        await asyncio.sleep(interval)
+        if stop_requested():
+            break
+        await resolve_unknown_orders_once(resolver)
 
 
 async def run_worker() -> None:
@@ -67,9 +102,12 @@ async def run_worker() -> None:
             signal.signal(signum, lambda *_, name=signame: request_stop(name))
 
     log_event(logger, logging.INFO, "worker_starting", runtime_role=RUNTIME_ROLE.value)
+    # Before any bot starts: settle the orders a crash or a lost answer left unknown. Never re-submits one.
+    resolver = build_unknown_order_resolver(db)
+    await resolve_unknown_orders_once(resolver)
     manager_task = asyncio.create_task(manager.start_manager(), name="bot-manager")
     sweep_task = asyncio.create_task(CredentialSweepV2(db).run_forever(stop_event.is_set), name="credential-sweep")
-    background = [sweep_task]
+    background = [sweep_task, asyncio.create_task(run_unknown_order_resolver(resolver, stop_event.is_set), name="unknown-order-resolver")]
     if health is not None:
         background.append(asyncio.create_task(run_credential_health(health, stop_event.is_set), name="credential-health"))
     try:
