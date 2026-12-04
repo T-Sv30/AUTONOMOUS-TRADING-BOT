@@ -40,6 +40,9 @@ CLIENT_ORDER_ID_PARAMS = {"coinbase_advanced": "client_order_id", "kraken": "cl_
 LOOKUP_INCONCLUSIVE_MESSAGE = "client_order_id lookup inconclusive"
 # Fills must add up to the order's filled size within this, or the fills are incomplete.
 FILL_SUM_TOLERANCE = 1e-9
+# Every ccxt request gets an explicit time budget (milliseconds). The resolver looks orders up while holding the
+# member's 60-second live_limits lock, so no single request may run unbounded.
+CCXT_TIMEOUT_MS = 10000
 
 ExchangeFactory = Callable[[str, dict[str, Any]], Any]
 
@@ -80,7 +83,7 @@ class CcxtAdapterV2:
         factory = exchange_factory or default_exchange_factory
         self._exchange = factory(
             CCXT_EXCHANGE_IDS[exchange_id],
-            {"apiKey": api_key, "secret": api_secret, "enableRateLimit": True},
+            {"apiKey": api_key, "secret": api_secret, "enableRateLimit": True, "timeout": CCXT_TIMEOUT_MS},
         )
 
     def __repr__(self) -> str:

@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import math
 from collections.abc import Awaitable, Callable
@@ -51,6 +52,13 @@ FILL_TOTAL_TOLERANCE = 1e-9
 # placement path until then.
 LEGACY_ORDER_EXCHANGE = CoinbaseLiveExecutionAdapterV2.adapter_name
 ALERT_DEDUPE_SECONDS = 3600
+# The order lookup runs while the member's live_limits lock is held (60 s TTL): it gets this long, well inside the TTL,
+# so the lock can never lapse under a resolve. A lookup past it leaves the order submit_unknown.
+RESOLVE_LOOKUP_BUDGET_SECONDS = 45
+RESOLVE_LOOKUP_TIMEOUT_MESSAGE = "order lookup by client order id ran past its time budget"
+# An order whose lookup keeps failing (unavailable or inconclusive) this long after it went unknown alerts the member
+# and every admin, deduplicated hourly.
+UNKNOWN_LOOKUP_INCONCLUSIVE_ALERT = "live_order_unknown_lookup_inconclusive"
 
 
 class LiveTradingServiceV2:
@@ -680,16 +688,26 @@ class LiveTradingServiceV2:
             return {"success": False, "status": "submit_unknown", "live_order_id": live_order_id, "resolution": resolution, **extra}
 
         try:
-            result = await adapter.fetch_order_by_client_id(client_order_id, symbol)
+            # Only the lookup touches the exchange; it is bounded so the lock cannot lapse under it. The bookings below
+            # are not cancelled midway: a half-booked order would be worse than a late one.
+            result = await asyncio.wait_for(adapter.fetch_order_by_client_id(client_order_id, symbol), timeout=RESOLVE_LOOKUP_BUDGET_SECONDS)
         except AdapterFillsIncomplete as exc:
             error = f"{type(exc).__name__}: {RESOLVE_FILLS_INCOMPLETE_MESSAGE}"
             await self._fills_incomplete(base_audit, error)
             return unresolved("fills_incomplete", error=error)
+        except TimeoutError:
+            # asyncio.wait_for's budget ran out (a TimeoutError raised by the adapter itself lands here too). Unknown.
+            logger.error("order lookup for unknown live order %s ran past its budget", live_order_id)
+            error = f"TimeoutError: {RESOLVE_LOOKUP_TIMEOUT_MESSAGE}"
+            await self._audit({**base_audit, "status": "resolve_lookup_failed", "error": error})
+            await self._alert_if_unknown_too_long(user_id, live_order_id, latest, now)
+            return unresolved("lookup_timeout", error=error)
         except Exception as exc:  # noqa: BLE001 - any lookup failure leaves the outcome unknown
             # The outcome is still unknown: keep the state and the halt.
             logger.error("order lookup for unknown live order %s failed: %s", live_order_id, type(exc).__name__)
             error = f"{type(exc).__name__}: {RESOLVE_LOOKUP_FAILED_MESSAGE}"
             await self._audit({**base_audit, "status": "resolve_lookup_failed", "error": error})
+            await self._alert_if_unknown_too_long(user_id, live_order_id, latest, now)
             return unresolved("lookup_failed", error=error)
 
         reconciliation_requirement = None
@@ -741,6 +759,22 @@ class LiveTradingServiceV2:
             "reconciliation_requirement": reconciliation_requirement,
             "live_ledger": live_ledger,
         }
+
+    async def _alert_if_unknown_too_long(self, user_id: str, live_order_id: str, latest: dict[str, Any], now: datetime) -> None:
+        """Alert the member and every admin, hourly, once an order whose lookup cannot settle it (unavailable,
+        inconclusive or over its budget) has been unknown for UNKNOWN_NOT_FOUND_GRACE since it was submitted.
+
+        The order went submit_unknown at its submit, so that transition's time is the submit time. Names the order id only.
+        """
+        if not self._grace_over(latest.get("created_at"), now):
+            return
+        await self._alert_member_and_admins(
+            user_id,
+            UNKNOWN_LOOKUP_INCONCLUSIVE_ALERT,
+            f"Live order {live_order_id} has had an unknown outcome for over 15 minutes and the exchange cannot settle it yet; "
+            "live orders stay blocked for this member until it is resolved",
+            {"live_order_id": live_order_id},
+        )
 
     @staticmethod
     def _grace_over(went_unknown_at: Any, now: datetime) -> bool:
