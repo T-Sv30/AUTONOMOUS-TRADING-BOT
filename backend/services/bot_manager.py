@@ -219,6 +219,7 @@ class BotManager:
                     f"A member's bot did not start ({reason}).",
                     {**context, "member_id": user_id},
                     dedupe_seconds=ALERT_DEDUPE_SECONDS,
+                    dedupe_field="member_id",  # one open alert per member, not one for all members
                 )
         finally:
             await self.heartbeat.release_bot_ownership(user_id)

@@ -20,10 +20,12 @@ class AlertService:
         message: str,
         context: dict[str, Any] | None = None,
         dedupe_seconds: int = 0,
+        dedupe_field: str = "symbol",
     ) -> dict[str, Any]:
         """Insert an alert. With dedupe_seconds > 0, a matching open alert seen within that window is counted instead.
 
-        A match has the same user, type and context symbol, is not acknowledged, and was last seen inside the window.
+        A match has the same user, type and context[dedupe_field] (the symbol by default), is not acknowledged, and was
+        last seen inside the window.
         """
         context = context or {}
         now = self.utc_now()
@@ -33,7 +35,7 @@ class AlertService:
                 {
                     "user_id": user_id,
                     "type": alert_type,
-                    "context.symbol": context.get("symbol"),
+                    f"context.{dedupe_field}": context.get(dedupe_field),
                     "acknowledged": False,
                     "last_seen_at": {"$gte": cutoff},
                 },
