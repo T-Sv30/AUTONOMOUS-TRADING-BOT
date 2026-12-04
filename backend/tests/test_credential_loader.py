@@ -5,13 +5,12 @@ import inspect
 
 import pytest
 from fakes import FakeDB
-from scripts.generate_credential_keys import generate
 
 import services.credential_loader_v2 as loader_module
+from scripts.generate_credential_keys import generate
 from services.credential_loader_v2 import CredentialLoaderV2, CredentialSuspended, NoActiveCredential
 from services.credential_vault_v2 import CredentialOpener, CredentialSealer, CredentialVaultError, opener_from_settings
 from services.settings_v2 import SettingsV2
-
 
 
 @pytest.fixture(scope="module")
