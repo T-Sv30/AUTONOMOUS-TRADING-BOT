@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 from pymongo.errors import DuplicateKeyError
 
 from services.alert_service import AlertService
+from services.exchange_adapter_v2 import ExchangeAdapter
 from services.execution_control_v2 import ExecutionControlV2
 from services.execution_service_v2 import ExecutionServiceV2
 from services.market_data_service import MarketDataService, MarketDataUnavailable
@@ -20,12 +21,28 @@ logger = logging.getLogger(__name__)
 
 
 class BotEngine:
-    def __init__(self, db, market: MarketDataService | None = None):
+    def __init__(
+        self,
+        db,
+        market: MarketDataService | None = None,
+        adapter: ExchangeAdapter | None = None,
+        owns_market: bool = True,
+    ):
+        """One member's paper bot.
+
+        adapter is the member's own ExchangeAdapter; current prices and orders go through it. In M3 every bot is
+        paper, so only a PaperExecutionAdapterV2 is accepted: a key-backed adapter is refused here (TypeError).
+        owns_market False leaves a shared market data service open when the engine stops.
+        """
+        if adapter is not None and not isinstance(adapter, PaperExecutionAdapterV2):
+            raise TypeError("A bot engine runs on the paper adapter only")
         self.db = db
         self.alerts = AlertService(db)
-        self.market = market or MarketDataService(db=db)
+        self.market = market or (adapter.market_data if adapter is not None else MarketDataService(db=db))
+        self._owns_market = owns_market
         # Decisions and paper fills read prices through the same market service.
-        self.execution = ExecutionServiceV2(TradingServiceV2(PaperExecutionAdapterV2(market_data=self.market)))
+        self.adapter = adapter or PaperExecutionAdapterV2(market_data=self.market)
+        self.execution = ExecutionServiceV2(TradingServiceV2(self.adapter))
         self.execution_control = ExecutionControlV2(db)
         self.portfolio = PortfolioServiceV2(db)
         self.planner = SignalPlannerV2()
@@ -47,7 +64,8 @@ class BotEngine:
 
     async def stop(self):
         self.running = False
-        await self.market.close()
+        if self._owns_market:
+            await self.market.close()
 
     def _now(self) -> datetime:
         clock = getattr(self.market, "clock", None)
@@ -101,8 +119,8 @@ class BotEngine:
         price_map = {}
         for symbol in symbols:
             try:
-                current = await self.market.get_current_price(symbol)
-                price_map[symbol] = float(current.get("price", 0.0))
+                ticker = await self.adapter.fetch_ticker(symbol)
+                price_map[symbol] = float(ticker.last)
             except Exception as exc:
                 await self.report_market_data_failure(user_id, symbol, exc)
         return price_map

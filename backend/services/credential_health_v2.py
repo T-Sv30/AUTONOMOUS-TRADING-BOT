@@ -33,6 +33,9 @@ logger = logging.getLogger(__name__)
 RECHECK_INTERVAL_SECONDS = 12 * 3600
 UNAVAILABLE_LIMIT = 3
 UNAVAILABLE_MIN_SPAN_SECONDS = 3600
+# The worker runs check_due every DUE_SWEEP_SECONDS; one sweep checks at most DUE_BATCH keys, oldest first.
+DUE_SWEEP_SECONDS = 600
+DUE_BATCH = 500
 
 OK = "ok"
 CAN_WITHDRAW = "can_withdraw"
@@ -80,13 +83,38 @@ class CredentialHealthV2:
         self.alerts = alerts or AlertService(db)
 
     async def due(self, now: datetime) -> list[dict[str, Any]]:
-        """Active credentials not checked within RECHECK_INTERVAL_SECONDS, as metadata without the sealed key."""
+        """Active credentials not checked within RECHECK_INTERVAL_SECONDS, as metadata without the sealed key.
+
+        Never-checked first, then oldest checked_at first, so a batch cap never starves a key.
+        """
         cutoff = _iso(now - timedelta(seconds=RECHECK_INTERVAL_SECONDS))
         query = {"status": "active", "$or": [{"checked_at": {"$lt": cutoff}}, {"checked_at": {"$exists": False}}]}
-        records = await self.db.exchange_credentials.find(query, METADATA_PROJECTION).to_list(500)
+        records = await self.db.exchange_credentials.find(query, METADATA_PROJECTION).sort("checked_at", 1).to_list(DUE_BATCH)
         for record in records:
             record.pop("sealed", None)
         return records
+
+    async def check_due(self, now: datetime) -> list[tuple[str, str]]:
+        """Check every due credential, oldest first. One failure is recorded by class name and never stops the rest.
+
+        Returns (credential id, outcome or exception class name) per credential, in the order checked.
+        """
+        results: list[tuple[str, str]] = []
+        for credential in await self.due(now):
+            try:
+                result = await self.check(credential, now)
+                results.append((credential["id"], result.outcome))
+            except Exception as exc:  # class name only: the text may echo key material
+                results.append((credential["id"], exc.__class__.__name__))
+                log_event(
+                    logger,
+                    logging.ERROR,
+                    "exchange_key_check_failed",
+                    user_id=credential.get("user_id"),
+                    exchange=credential.get("exchange"),
+                    error=exc.__class__.__name__,
+                )
+        return results
 
     async def check(self, credential: dict[str, Any], now: datetime) -> HealthResult:
         """Re-check one stored key and apply the policy. Raises NoActiveCredential if it is no longer active."""

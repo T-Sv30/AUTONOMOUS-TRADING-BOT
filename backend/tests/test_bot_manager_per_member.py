@@ -260,7 +260,7 @@ async def test_a_bot_engine_refuses_a_key_backed_adapter():
     class KeyBacked:
         market_data = None
 
-    with pytest.raises(TypeError):
+    with pytest.raises(TypeError, match="paper adapter only"):
         BotEngine(FakeDB(), adapter=KeyBacked())
 
 

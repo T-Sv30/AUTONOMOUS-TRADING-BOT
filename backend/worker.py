@@ -1,15 +1,41 @@
 import asyncio
 import logging
 import signal
+from datetime import UTC, datetime
 
 from app_state import client, db
 from runtime_config import RUNTIME_ROLE, RuntimeRole
 from services.bot_manager import BotManager
+from services.credential_health_v2 import DUE_SWEEP_SECONDS, CredentialHealthV2
 from services.credential_sweep_v2 import CredentialSweepV2
+from services.credential_vault_v2 import opener_from_settings
+from services.exchange_credential_service_v2 import SUPPORTED_EXCHANGES
+from services.settings_v2 import SETTINGS
 from services.structured_logging import configure_logging, log_event
 
 configure_logging()
 logger = logging.getLogger(__name__)
+
+
+def build_credential_health(database) -> CredentialHealthV2 | None:
+    """The key health checker, or None when this process holds no credential private key."""
+    opener = opener_from_settings(SETTINGS)
+    if opener is None:
+        log_event(logger, logging.WARNING, "credential_health_disabled", reason="no_credential_private_key")
+        return None
+    return CredentialHealthV2(database, opener, {name: cls() for name, cls in SUPPORTED_EXCHANGES.items()}, None)
+
+
+async def run_credential_health(health: CredentialHealthV2, stop_requested) -> None:
+    """Re-check due keys every DUE_SWEEP_SECONDS, oldest first. A failed sweep is logged by class name, never raised."""
+    while not stop_requested():
+        try:
+            await health.check_due(datetime.now(UTC))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log_event(logger, logging.ERROR, "credential_health_sweep_failed", error=exc.__class__.__name__)
+        await asyncio.sleep(DUE_SWEEP_SECONDS)
 
 
 async def run_worker() -> None:
@@ -21,7 +47,8 @@ async def run_worker() -> None:
     if RUNTIME_ROLE not in {RuntimeRole.WORKER, RuntimeRole.ALL}:
         log_event(logger, logging.WARNING, "worker_started_with_non_worker_role", runtime_role=RUNTIME_ROLE.value)
 
-    manager = BotManager(db)
+    health = build_credential_health(db)
+    manager = BotManager(db, health=health)
     stop_event = asyncio.Event()
 
     def request_stop(signum=None):
@@ -42,6 +69,9 @@ async def run_worker() -> None:
     log_event(logger, logging.INFO, "worker_starting", runtime_role=RUNTIME_ROLE.value)
     manager_task = asyncio.create_task(manager.start_manager(), name="bot-manager")
     sweep_task = asyncio.create_task(CredentialSweepV2(db).run_forever(stop_event.is_set), name="credential-sweep")
+    background = [sweep_task]
+    if health is not None:
+        background.append(asyncio.create_task(run_credential_health(health, stop_event.is_set), name="credential-health"))
     try:
         await stop_event.wait()
     except asyncio.CancelledError:
@@ -49,11 +79,12 @@ async def run_worker() -> None:
         raise
     finally:
         manager.running = False
-        sweep_task.cancel()
-        try:
-            await sweep_task
-        except asyncio.CancelledError:
-            pass
+        for task in background:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
         manager_task.cancel()
         try:
             await manager_task
