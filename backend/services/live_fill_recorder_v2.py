@@ -103,17 +103,8 @@ class LiveFillRecorderV2:
         (same member and exchange, same exchange or client order id) already booked under a synthetic id takes no
         other id, and one booked under real ids takes no synthetic id. Several real trades of one order are fine.
         """
-        same_order = []
-        if fill.order_id:
-            same_order.append({"order_id": fill.order_id})
-        if fill.client_order_id:
-            same_order.append({"client_order_id": fill.client_order_id})
-        if not same_order:
-            return
-        query = {"user_id": user_id, "book": LIVE_BOOK, "exchange": fill.exchange, "$or": same_order}
-        booked = await self.db.ledger_entries.find(query, {"_id": 0, "trade_id": 1}).to_list(None)
-        for entry in booked:
-            other = entry.get("trade_id")
+        booked = await self.ledger.order_trade_ids(user_id, fill.exchange, order_id=fill.order_id, client_order_id=fill.client_order_id)
+        for other in booked:
             if other != fill.trade_id and (is_synthetic_trade_id(other) or is_synthetic_trade_id(fill.trade_id)):
                 raise LiveLedgerError(f"order of trade {fill.trade_id} is already booked under trade {other}; one trade-id source per order")
 

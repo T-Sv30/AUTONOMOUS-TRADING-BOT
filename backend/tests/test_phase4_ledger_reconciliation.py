@@ -204,6 +204,7 @@ async def test_every_ledger_query_names_a_book():
     await ledger.reconcile("user-1", starting_cash=1000.0)
     await ledger.list_entries("user-1")
     await ledger.book_entries("user-1", "live")
+    await ledger.order_trade_ids("user-1", "kraken", order_id="o-1", client_order_id="c-1")
     await portfolio.rebuild_from_ledger("user-1", starting_cash=1000.0)
     await portfolio.reconcile_with_ledger("user-1", starting_cash=1000.0)
     await portfolio.get_dashboard_stats("user-1")

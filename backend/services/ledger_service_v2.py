@@ -242,6 +242,17 @@ class LedgerServiceV2:
         query = {"user_id": user_id, "book": book_filter(book), "symbol": symbol}
         return await self.db.ledger_entries.find(query, {"_id": 0}).sort("created_at", 1).to_list(None)
 
+    async def order_trade_ids(
+        self, user_id: str, exchange: str, *, order_id: str | None, client_order_id: str | None, book: str = LIVE_BOOK
+    ) -> list[str]:
+        """Trade ids booked in one book for one order of one exchange, matched on its exchange or client order id."""
+        same_order = [{key: value} for key, value in (("order_id", order_id), ("client_order_id", client_order_id)) if value]
+        if not same_order:
+            return []
+        query = {"user_id": user_id, "book": book_filter(book), "exchange": exchange, "$or": same_order}
+        entries = await self.db.ledger_entries.find(query, {"_id": 0, "trade_id": 1}).to_list(None)
+        return [str(entry["trade_id"]) for entry in entries if entry.get("trade_id")]
+
     async def rebuild_from_ledger(self, user_id: str, starting_cash: float = 10000.0, book: str = PAPER_BOOK) -> dict[str, Any]:
         """Balances from one book. For the live book pass starting_cash 0: its cash is the net cash flow of live fills."""
         query = {"user_id": user_id, "book": book_filter(book)}
