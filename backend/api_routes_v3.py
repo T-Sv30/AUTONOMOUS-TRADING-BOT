@@ -275,12 +275,17 @@ async def emit_manual_live_unresolved_reconciliation_alerts(current_user: dict =
     return await ManualLivePilotReviewServiceV2(db).emit_unresolved_reconciliation_alerts(current_user["id"])
 
 
+def live_order_adapter_error_detail(exc: Exception) -> str:
+    """A fixed code and the exception class: the message may carry an exchange response body, a URL or a credential."""
+    return f"LIVE_ORDER_ADAPTER_ERROR: {type(exc).__name__}"
+
+
 @api_router.post("/live-trading/market-buy")
 async def live_market_buy(request: LiveMarketBuyRequest, current_user: dict = Depends(get_current_user)):
     try:
         return await LiveTradingServiceV2(db).place_market_buy(current_user["id"], request.symbol, request.notional_usd, approval_token=request.approval_token, dry_run=request.dry_run)
     except CoinbaseLiveExecutionError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        raise HTTPException(status_code=503, detail=live_order_adapter_error_detail(exc)) from None
 
 
 @api_router.post("/live-trading/market-sell")
@@ -288,7 +293,7 @@ async def live_market_sell(request: LiveMarketSellRequest, current_user: dict = 
     try:
         return await LiveTradingServiceV2(db).place_market_sell(current_user["id"], request.symbol, request.base_units, reference_price=request.reference_price, approval_token=request.approval_token, dry_run=request.dry_run)
     except CoinbaseLiveExecutionError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        raise HTTPException(status_code=503, detail=live_order_adapter_error_detail(exc)) from None
 
 
 @api_router.post("/live-trading/orders/{live_order_id}/resolve")

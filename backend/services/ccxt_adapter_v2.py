@@ -34,6 +34,8 @@ CCXT_EXCHANGE_IDS = {"coinbase_advanced": "coinbase", "kraken": "kraken"}
 # The create-order request field each exchange takes the client order id in (ccxt 4.5.95 passes extra params
 # through to the request: coinbase.create_order and kraken.create_order / order_request).
 CLIENT_ORDER_ID_PARAMS = {"coinbase_advanced": "client_order_id", "kraken": "cl_ord_id"}
+# A lookup that cannot prove an order was never placed raises this instead of returning None.
+LOOKUP_INCONCLUSIVE_MESSAGE = "client_order_id lookup inconclusive"
 # Fills must add up to the order's filled size within this, or the fills are incomplete.
 FILL_SUM_TOLERANCE = 1e-9
 
@@ -302,10 +304,13 @@ class CcxtAdapterV2:
         raise error
 
     async def fetch_order_by_client_id(self, client_order_id: str, symbol: str) -> OrderResult | None:
-        """The order this member sent with client_order_id, or None when the exchange lists none.
+        """The order this member sent with client_order_id, or None only when the exchange proves there is none.
 
-        Kraken filters on cl_ord_id server-side across open and closed orders. Coinbase Advanced lists the most
-        recent orders of the symbol, which this filters on client_order_id.
+        Kraken filters on cl_ord_id server-side across open and closed orders, so a miss there is exhaustive and
+        returns None. Coinbase Advanced (ccxt 4.5.95) has no lookup or filter by client order id: this scans one
+        bounded page of the symbol's most recent orders, so a miss there proves nothing and raises
+        AdapterUnavailable ("client_order_id lookup inconclusive"). A caller resolving an unknown outcome then keeps
+        the order unknown and the member halted.
         """
         if not client_order_id:
             raise ValueError("client_order_id is required")
@@ -319,7 +324,9 @@ class CcxtAdapterV2:
             orders = await self._call("fetch_orders", exchange.fetch_orders, market)
         found = {str(order.get("id")): order for order in orders if order.get("clientOrderId") == client_order_id}
         if not found:
-            return None
+            if self.exchange_id == "kraken":
+                return None
+            raise AdapterUnavailable(f"{self.exchange_id} {LOOKUP_INCONCLUSIVE_MESSAGE}")
         if len(found) > 1:
             raise AdapterError(f"{self.exchange_id} lists several orders with one client order id")
         trades = await self._call("fetch_my_trades", exchange.fetch_my_trades, market)
