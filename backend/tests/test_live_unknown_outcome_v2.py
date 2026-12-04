@@ -1,7 +1,7 @@
 """P0-8: a live order whose outcome is unknown is recorded, halted and resolved, never retried blind."""
 
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fakes import FakeDB
@@ -192,7 +192,14 @@ async def test_resolve_finds_a_filled_order_by_client_oid_and_releases_the_halt(
 async def test_resolve_marks_an_order_the_exchange_never_saw_as_failed(monkeypatch):
     exchange, fake_db, service, order_id = await unknown_order(monkeypatch, FakeResponse(404, {"message": "NotFound"}))
 
-    resolved = await service.resolve_unknown(USER, order_id)
+    # M3 task 7: a fresh order may not be listed yet, so "not found" fails it only 15 minutes after it went unknown.
+    early = await service.resolve_unknown(USER, order_id, now=datetime.now(UTC) + timedelta(minutes=14))
+
+    assert (early["status"], early["resolution"]) == ("submit_unknown", "not_found_yet"), early
+    assert await state_of(fake_db, order_id) == "submit_unknown"
+    assert len(active_user_halts(fake_db)) == 1
+
+    resolved = await service.resolve_unknown(USER, order_id, now=datetime.now(UTC) + timedelta(minutes=16))
 
     assert await state_of(fake_db, order_id) == "failed"
     assert resolved["status"] == "failed"
