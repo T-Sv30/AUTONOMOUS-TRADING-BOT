@@ -26,6 +26,7 @@ from services.ccxt_adapter_v2 import CcxtAdapterV2
 from services.coinbase_live_execution_adapter_v2 import CoinbaseLiveExecutionAdapterV2
 from services.credential_loader_v2 import CredentialLoaderV2, CredentialSuspended, NoActiveCredential
 from services.credential_vault_v2 import CredentialOpener, CredentialSealer
+from services.alert_service import AlertService
 from services.live_balance_reconciler_v2 import (
     BALANCE_GAP_ALERT,
     BALANCE_UNAVAILABLE_ALERT,
@@ -37,7 +38,6 @@ from services.live_balance_reconciler_v2 import (
     RECONCILE_INTERVAL_SECONDS,
     LiveBalanceReconcilerV2,
 )
-from services.alert_service import AlertService
 from services.live_fill_recorder_v2 import LiveFillRecorderV2
 from services.live_limits_v2 import LiveLimitsServiceV2
 from services.live_pre_submit_safety_service_v2 import LivePreSubmitSafetyServiceV2

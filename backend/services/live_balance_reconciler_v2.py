@@ -212,23 +212,54 @@ class LiveBalanceReconcilerV2:
             "halted_user_ids": sorted(halted),
             "checked_at": now.isoformat(),
         }
+        # live_balance_reconciliations is an internal collection, not member-readable: it keeps the full group detail.
         await self.db.live_balance_reconciliations.insert_one(dict(result))  # copy: insert_one adds an ObjectId _id
         if halted:
-            fields = ("asset", "book_units", "exchange_units", "shortfall")
+            halted_sorted = sorted(halted)
+            is_shared = group.exchange == OPERATOR_EXCHANGE
+            admin_fields = ("asset", "book_units", "exchange_units", "shortfall")
             gap_rows = [row for row in assets if row["gap"]]
-            gaps = [{key: row[key] for key in fields} for row in gap_rows]
-            for user_id in sorted(halted):
-                own = [{key: row[key] for key in fields} for row in gap_rows if user_id in row["members"]]
+            admin_assets = [{key: row[key] for key in admin_fields} for row in gap_rows]
+            # Each member gets their own copy: only their own id, their own assets, and their own book units;
+            # a shared-account shortfall is flagged, but the group totals never reach a member.
+            for user_id in halted_sorted:
+                own = [
+                    {"asset": row["asset"], "book_units": round(group.holdings[row["asset"]][user_id], 12)}
+                    for row in gap_rows
+                    if user_id in row["members"]
+                ]
                 await self._halt(user_id, group.exchange, own, now)
-            names = ", ".join(row["asset"] for row in gaps)
-            await self._alert(
-                sorted(halted),
+                for own_row in own:
+                    member_context = {
+                        "exchange": group.exchange,
+                        "user_id": user_id,
+                        "asset": own_row["asset"],
+                        "book_units": own_row["book_units"],
+                        "shared_account_shortfall": is_shared,
+                    }
+                    await self._alert_member(
+                        user_id,
+                        BALANCE_GAP_ALERT,
+                        self._member_gap_message(group.exchange, own_row["asset"]),
+                        member_context,
+                    )
+            admin_message = (
+                f"The {group.exchange} balance of {', '.join(row['asset'] for row in admin_assets)} is below the live "
+                f"ledger; live orders are halted for {len(halted_sorted)} member(s) until an admin releases them"
+            )
+            await self._alert_admins(
                 BALANCE_GAP_ALERT,
-                f"The {group.exchange} balance of {names} is below the live ledger; live orders are halted for "
-                f"{len(halted)} member(s) until an admin releases them",
-                {"exchange": group.exchange, "user_ids": sorted(halted), "assets": gaps},
+                admin_message,
+                {"exchange": group.exchange, "user_ids": halted_sorted, "assets": admin_assets},
             )
         return result
+
+    @staticmethod
+    def _member_gap_message(exchange: str | None, asset: str) -> str:
+        return (
+            f"Your {exchange} balance for {asset} is below the live ledger; your live orders on {exchange} are "
+            "halted until an admin releases them"
+        )
 
     async def _halt(self, user_id: str, exchange: str | None, gaps: list[dict[str, Any]], now: datetime) -> None:
         """One active live_balance_gap halt per member, with no expiry, and one pending reconciliation requirement per
@@ -258,23 +289,40 @@ class LiveBalanceReconcilerV2:
             }
         )
 
-    async def _alert(self, user_ids: list[str], alert_type: str, message: str, context: dict[str, Any]) -> None:
-        """One critical alert to each of these members and one to every admin, deduplicated hourly per check: the same
-        exchange and the same members. Best effort."""
+    async def _alert_member(self, user_id: str, alert_type: str, message: str, context: dict[str, Any]) -> None:
+        """One critical alert to a single member, deduplicated hourly on exchange:asset:user_id (gap) or exchange:user_id
+        (unavailable). Member-facing: never carries other members' ids, the summed book, or the operator totals.
+        Best effort."""
+        asset = context.get("asset")
+        key_tail = f":{asset}" if asset else ""
+        context = {**context, "check_key": f"{context.get('exchange')}{key_tail}:{user_id}"}
+        try:
+            alerts = AlertService(self.db)
+            await alerts.emit(user_id, alert_type, "critical", message, context, dedupe_seconds=ALERT_DEDUPE_SECONDS, dedupe_field="check_key")
+        except Exception as exc:  # noqa: BLE001 - the halt and the records stand either way
+            logger.error("could not alert member %s on a live balance check on %s: %s", user_id, context.get("exchange"), type(exc).__name__)
+
+    async def _alert_admins(self, alert_type: str, message: str, context: dict[str, Any]) -> None:
+        """One critical alert to every admin, with the full group context, deduplicated hourly on
+        exchange:sorted(user_ids). Best effort. An admin who is also one of the halted members gets this admin copy in
+        addition to their own member copy: that way the admin inbox always carries the group picture."""
+        user_ids = list(context.get("user_ids") or [])
         context = {**context, "check_key": f"{context.get('exchange')}:{','.join(user_ids)}"}
         try:
             alerts = AlertService(self.db)
-            recipients = list(user_ids) + [admin_id for admin_id in await alerts.admin_ids() if admin_id not in user_ids]
-            for recipient in recipients:
-                await alerts.emit(recipient, alert_type, "critical", message, context, dedupe_seconds=ALERT_DEDUPE_SECONDS, dedupe_field="check_key")
+            for admin_id in await alerts.admin_ids():
+                await alerts.emit(admin_id, alert_type, "critical", message, context, dedupe_seconds=ALERT_DEDUPE_SECONDS, dedupe_field="check_key")
         except Exception as exc:  # noqa: BLE001 - the halt and the records stand either way
-            logger.error("could not alert on a live balance check on %s: %s", context.get("exchange"), type(exc).__name__)
+            logger.error("could not alert admins on a live balance check on %s: %s", context.get("exchange"), type(exc).__name__)
 
     # -- failures ------------------------------------------------------------------------------------------------
 
     async def _failed(self, group: CheckGroup, now: datetime, error: str, *, status: str = "fetch_failed") -> dict[str, Any]:
-        """Count one failed read for each member of the group; from the third in a row, alert. Never halts."""
-        alerting: list[str] = []
+        """Count one failed read for each member of the group; from the third in a row, alert. Never halts.
+
+        Member and admin alerts carry different contexts: a member sees only their own id and their own failure count,
+        and the admin alert carries the whole group (every member on an unreadable operator account)."""
+        alerting: list[tuple[str, int]] = []
         worst = 0
         for user_id in group.user_ids:
             try:
@@ -290,15 +338,22 @@ class LiveBalanceReconcilerV2:
                 continue
             failures = int((counter or {}).get("consecutive_failures", 0) or 0)
             if failures >= FETCH_FAILURES_BEFORE_ALERT:
-                alerting.append(user_id)
+                alerting.append((user_id, failures))
                 worst = max(worst, failures)
         if alerting:
-            await self._alert(
-                alerting,
+            for user_id, failures in alerting:
+                await self._alert_member(
+                    user_id,
+                    BALANCE_UNAVAILABLE_ALERT,
+                    f"Your {group.exchange} balance could not be checked against the live ledger {failures} times in a "
+                    f"row ({error}); it is not known to match",
+                    {"exchange": group.exchange, "user_id": user_id, "error": error, "consecutive_failures": failures},
+                )
+            await self._alert_admins(
                 BALANCE_UNAVAILABLE_ALERT,
                 f"The {group.exchange} balance could not be checked against the live ledger {worst} times in a row ({error}); "
                 "it is not known to match",
-                {"exchange": group.exchange, "user_ids": alerting, "error": error, "consecutive_failures": worst},
+                {"exchange": group.exchange, "user_ids": [user_id for user_id, _ in alerting], "error": error, "consecutive_failures": worst},
             )
         return {"status": status, "exchange": group.exchange, "user_ids": list(group.user_ids), "error": error, "checked_at": now.isoformat()}
 
