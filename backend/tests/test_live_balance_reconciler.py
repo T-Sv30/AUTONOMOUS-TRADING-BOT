@@ -22,11 +22,11 @@ from test_live_fill_recorder import fill, indexed_db
 from test_live_unknown_outcome_v2 import FakeExchange, FakeResponse
 
 from scripts.generate_credential_keys import generate
+from services.alert_service import AlertService
 from services.ccxt_adapter_v2 import CcxtAdapterV2
 from services.coinbase_live_execution_adapter_v2 import CoinbaseLiveExecutionAdapterV2
 from services.credential_loader_v2 import CredentialLoaderV2, CredentialSuspended, NoActiveCredential
 from services.credential_vault_v2 import CredentialOpener, CredentialSealer
-from services.alert_service import AlertService
 from services.live_balance_reconciler_v2 import (
     BALANCE_GAP_ALERT,
     BALANCE_UNAVAILABLE_ALERT,
@@ -353,6 +353,7 @@ async def test_the_shared_operator_account_is_compared_with_the_summed_books():
     assert db.execution_locks.docs == []
 
     # Gate fix I-1: the member-facing copies carry no other-member ids, no summed book, and no operator balance.
+    # Ruling shape: member context = {user_id, exchange, asset, book_units, shared_account_shortfall}.
     member_a_alerts = [alert for alert in alerts_of(db, BALANCE_GAP_ALERT) if alert["user_id"] == "member-a"]
     assert len(member_a_alerts) == 1
     a_context = member_a_alerts[0]["context"]
@@ -360,19 +361,18 @@ async def test_the_shared_operator_account_is_compared_with_the_summed_books():
     assert "member-b" not in repr(a_context) and "member-b" not in a_message
     assert "member-c" not in repr(a_context) and "member-c" not in a_message
     assert "0.025" not in repr(a_context) and "0.025" not in a_message  # the operator account's BTC balance
-    # The summed book (0.03) and member-b's own (0.02) must not appear as numeric values in the member copy.
-    for forbidden in (0.025, 0.03, 0.02):
-        for row in a_context.get("assets") or []:
-            for value in row.values():
-                assert value != pytest.approx(forbidden), (forbidden, row)
+    # The summed book (0.03) and member-b's own (0.02) must not appear as values in the member copy.
+    for value in a_context.values():
+        for forbidden in (0.025, 0.03, 0.02):
+            if isinstance(value, (int, float)):
+                assert value != pytest.approx(forbidden), (forbidden, a_context)
     assert a_context.get("user_id") == "member-a"
     assert "user_ids" not in a_context
     assert a_context.get("shared_account_shortfall") is True
-    a_assets = a_context.get("assets") or []
-    assert [row["asset"] for row in a_assets] == ["BTC"]
-    assert a_assets[0]["book_units"] == pytest.approx(0.01)  # member-a's own book, not the sum
-    assert "exchange_units" not in a_assets[0]
-    assert "shortfall" not in a_assets[0]  # the shortfall comes from the summed figures; keep it out of the member copy
+    assert a_context.get("asset") == "BTC"
+    assert a_context.get("book_units") == pytest.approx(0.01)  # member-a's own book, not the sum
+    assert "exchange_units" not in a_context
+    assert "shortfall" not in a_context  # the shortfall comes from the summed figures; keep it out of the member copy
     # The member-visible message mentions only this member, not the count of other halted members.
     assert "2 member" not in a_message
     assert "member(s)" not in a_message
@@ -383,8 +383,9 @@ async def test_the_shared_operator_account_is_compared_with_the_summed_books():
     assert "member-c" not in repr(req_assets)
     for row in req_assets:
         for value in row.values():
-            for forbidden in (0.025, 0.03, 0.02):
-                assert value != pytest.approx(forbidden), (forbidden, row)
+            if isinstance(value, (int, float)):
+                for forbidden in (0.025, 0.03, 0.02):
+                    assert value != pytest.approx(forbidden), (forbidden, row)
     assert [row["asset"] for row in req_assets] == ["BTC"]
     assert req_assets[0]["book_units"] == pytest.approx(0.01)
     assert "exchange_units" not in req_assets[0]
@@ -460,11 +461,17 @@ async def test_get_alerts_for_a_member_leaks_no_other_member_or_operator_figures
         message = alert.get("message") or ""
         assert "member-b" not in repr(ctx) and "member-b" not in message
         assert "user_ids" not in ctx
+        assert "exchange_units" not in ctx
+        for value in ctx.values():
+            if isinstance(value, (int, float)):
+                for forbidden in (0.025, 0.03, 0.02):
+                    assert value != pytest.approx(forbidden), (alert["type"], forbidden, ctx)
         for row in ctx.get("assets") or []:
             assert "exchange_units" not in row
             for value in row.values():
-                for forbidden in (0.025, 0.03, 0.02):
-                    assert value != pytest.approx(forbidden), (alert["type"], forbidden, row)
+                if isinstance(value, (int, float)):
+                    for forbidden in (0.025, 0.03, 0.02):
+                        assert value != pytest.approx(forbidden), (alert["type"], forbidden, row)
     # Admin side still sees the full context (both halted member ids reach the admin alerts).
     admin_alerts = await alerts_service.list_alerts(ADMIN, limit=100)
     admin_ctxs = [alert.get("context") or {} for alert in admin_alerts]
