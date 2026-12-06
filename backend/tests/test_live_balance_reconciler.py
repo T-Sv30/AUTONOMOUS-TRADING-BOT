@@ -37,6 +37,7 @@ from services.live_balance_reconciler_v2 import (
     RECONCILE_INTERVAL_SECONDS,
     LiveBalanceReconcilerV2,
 )
+from services.alert_service import AlertService
 from services.live_fill_recorder_v2 import LiveFillRecorderV2
 from services.live_limits_v2 import LiveLimitsServiceV2
 from services.live_pre_submit_safety_service_v2 import LivePreSubmitSafetyServiceV2
@@ -351,6 +352,50 @@ async def test_the_shared_operator_account_is_compared_with_the_summed_books():
     assert exchange.gets == [f"{adapter.base_url}/accounts"]  # one read of the shared account per pass
     assert db.execution_locks.docs == []
 
+    # Gate fix I-1: the member-facing copies carry no other-member ids, no summed book, and no operator balance.
+    member_a_alerts = [alert for alert in alerts_of(db, BALANCE_GAP_ALERT) if alert["user_id"] == "member-a"]
+    assert len(member_a_alerts) == 1
+    a_context = member_a_alerts[0]["context"]
+    a_message = member_a_alerts[0]["message"]
+    assert "member-b" not in repr(a_context) and "member-b" not in a_message
+    assert "member-c" not in repr(a_context) and "member-c" not in a_message
+    assert "0.025" not in repr(a_context) and "0.025" not in a_message  # the operator account's BTC balance
+    # The summed book (0.03) and member-b's own (0.02) must not appear as numeric values in the member copy.
+    for forbidden in (0.025, 0.03, 0.02):
+        for row in a_context.get("assets") or []:
+            for value in row.values():
+                assert value != pytest.approx(forbidden), (forbidden, row)
+    assert a_context.get("user_id") == "member-a"
+    assert "user_ids" not in a_context
+    assert a_context.get("shared_account_shortfall") is True
+    a_assets = a_context.get("assets") or []
+    assert [row["asset"] for row in a_assets] == ["BTC"]
+    assert a_assets[0]["book_units"] == pytest.approx(0.01)  # member-a's own book, not the sum
+    assert "exchange_units" not in a_assets[0]
+    assert "shortfall" not in a_assets[0]  # the shortfall comes from the summed figures; keep it out of the member copy
+    # The member-visible message mentions only this member, not the count of other halted members.
+    assert "2 member" not in a_message
+    assert "member(s)" not in a_message
+    # Member requirement records contain only this member's figures: no summed book, no operator total, no other ids.
+    [requirement] = pending_requirements(db, "member-a")
+    req_assets = requirement.get("assets") or []
+    assert "member-b" not in repr(req_assets)
+    assert "member-c" not in repr(req_assets)
+    for row in req_assets:
+        for value in row.values():
+            for forbidden in (0.025, 0.03, 0.02):
+                assert value != pytest.approx(forbidden), (forbidden, row)
+    assert [row["asset"] for row in req_assets] == ["BTC"]
+    assert req_assets[0]["book_units"] == pytest.approx(0.01)
+    assert "exchange_units" not in req_assets[0]
+    # The admin alert still carries the full group context: both halted member ids, the summed book, and the operator balance.
+    [admin_alert] = [alert for alert in alerts_of(db, BALANCE_GAP_ALERT) if alert["user_id"] == ADMIN]
+    admin_ctx = admin_alert["context"]
+    assert sorted(admin_ctx.get("user_ids") or []) == ["member-a", "member-b"]
+    admin_btc = next(row for row in admin_ctx["assets"] if row["asset"] == "BTC")
+    assert admin_btc["book_units"] == pytest.approx(0.03)
+    assert admin_btc["exchange_units"] == pytest.approx(0.025)
+
 
 @pytest.mark.asyncio
 async def test_the_shared_operator_account_covering_the_summed_books_is_quiet():
@@ -381,7 +426,49 @@ async def test_an_unreadable_operator_account_counts_for_each_member_on_it():
 
     assert db.live_halts.docs == []
     assert sorted(alert["user_id"] for alert in alerts_of(db, BALANCE_UNAVAILABLE_ALERT)) == sorted(["member-a", "member-b", ADMIN])
+
+    # Gate fix I-1: member-facing live_balance_unavailable alerts carry only the member's own id, not the group list.
+    [member_a_alert] = [alert for alert in alerts_of(db, BALANCE_UNAVAILABLE_ALERT) if alert["user_id"] == "member-a"]
+    a_text = repr(member_a_alert)
+    assert "member-b" not in a_text
+    a_ctx = member_a_alert["context"]
+    assert a_ctx.get("user_id") == "member-a"
+    assert "user_ids" not in a_ctx
+    # The admin alert carries both halted member ids.
+    [admin_alert] = [alert for alert in alerts_of(db, BALANCE_UNAVAILABLE_ALERT) if alert["user_id"] == ADMIN]
+    assert sorted(admin_alert["context"].get("user_ids") or []) == ["member-a", "member-b"]
     assert_no_leak(db)
+
+
+@pytest.mark.asyncio
+async def test_get_alerts_for_a_member_leaks_no_other_member_or_operator_figures():
+    """Gate fix I-1: GET /api/alerts is a thin wrapper over AlertService.list_alerts(user_id); the alerts a halted member
+    reads for themself must never contain another member's id, the summed book units, or the operator account's total."""
+    db = await fresh_db()
+    await book(db, "member-a", OPERATOR, 0.01)
+    await book(db, "member-b", OPERATOR, 0.02)
+    adapter, _ = operator_adapter([account("BTC", 0.025), account("USD", 100.0)])
+    reconciler = LiveBalanceReconcilerV2(db, SpyLoader(), adapter)
+
+    await reconciler.run_once(datetime.now(UTC))
+
+    alerts_service = AlertService(db)
+    a_alerts = await alerts_service.list_alerts("member-a", limit=100)
+    assert a_alerts, "the halted member should have at least one alert on /api/alerts"
+    for alert in a_alerts:
+        ctx = alert.get("context") or {}
+        message = alert.get("message") or ""
+        assert "member-b" not in repr(ctx) and "member-b" not in message
+        assert "user_ids" not in ctx
+        for row in ctx.get("assets") or []:
+            assert "exchange_units" not in row
+            for value in row.values():
+                for forbidden in (0.025, 0.03, 0.02):
+                    assert value != pytest.approx(forbidden), (alert["type"], forbidden, row)
+    # Admin side still sees the full context (both halted member ids reach the admin alerts).
+    admin_alerts = await alerts_service.list_alerts(ADMIN, limit=100)
+    admin_ctxs = [alert.get("context") or {} for alert in admin_alerts]
+    assert any("member-b" in (ctx.get("user_ids") or []) for ctx in admin_ctxs)
 
 
 @pytest.mark.asyncio
