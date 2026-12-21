@@ -338,18 +338,32 @@ CI on `b9ee25d` is red. Only the "Backend lint, security, and dependency audit" 
 - (b) `grep -rn orjson backend --include=*.py`: zero matches. Backend code never imports orjson directly.
 - (c) Option C feasibility: ccxt declares `orjson<4,>=3.11.9` as a hard install dependency. pip refuses to install ccxt without a matching orjson. Option C therefore reduces to Option B (fork ccxt or patch setup metadata).
 
-**Options presented to the owner (pick one before Task 10a):**
+**Decision (owner, 2026-12-21): Option A, with guards.** B and C are impractical because ccxt hard-pins orjson. The waiver must not rot: CI fails after the review date and CI fails if anyone imports orjson directly (which keeps the "no direct use" premise true).
 
-| Option | What it does | Cost | Residual risk |
-| --- | --- | --- | --- |
-| A | `pip-audit --ignore-vuln PYSEC-2026-4403 PYSEC-2026-4404 PYSEC-2026-4405 PYSEC-2026-4406` in CI, with a written waiver in `docs/security/VULN_WAIVERS.md` carrying (i) exposure analysis: no direct use in backend code; ccxt uses orjson only to parse exchange HTTP responses over TLS, so a payload must come from a compromised exchange endpoint; (ii) review date 2027-01-31; (iii) revisit triggers (ccxt pin bumped, upstream patch released, a new CVE added) | Lowest; one CI flag + 1 markdown file; no runtime change | 4 CVEs stay unfixed in the dep; mitigated by no direct use and TLS-only payload path |
-| B | Maintained fork of ccxt that drops the orjson pin or bundles a patched orjson | Ongoing fork maintenance; not justified without a specific fork the owner trusts | Fork rot; misses upstream fixes |
-| C | Remove orjson by patching ccxt's declared deps | Blocked: ccxt pins orjson as a hard runtime dep; equivalent to Option B |
+`pip-audit`'s `--ignore-vuln` takes **one ID per flag** and may be repeated (confirmed via `python -m pip_audit --help`). The CI step is exactly:
 
-Controller's recommendation: **Option A** is the only clean path on the facts I have. Owner must pick and the plan is updated accordingly before 10a dispatch.
+```yaml
+- name: Dependency audit
+  run: |
+    python -m pip_audit -r requirements.txt \
+      --ignore-vuln PYSEC-2026-4403 \
+      --ignore-vuln PYSEC-2026-4404 \
+      --ignore-vuln PYSEC-2026-4405 \
+      --ignore-vuln PYSEC-2026-4406
+- name: orjson waiver guards
+  run: |
+    python - <<'EOF'
+    import datetime, sys
+    if datetime.date.today() > datetime.date(2027, 1, 31):
+        sys.exit("orjson waiver expired: re-review docs/security/VULN_WAIVERS.md")
+    EOF
+    if grep -rn --include='*.py' -E '^\s*(import|from)\s+orjson' . ; then echo "direct orjson import breaks the waiver premise"; exit 1; fi
+```
 
-- [ ] **Step 1:** Owner picks A / B / C. Controller adds the chosen change to CI (`.github/workflows/ci.yml`) and, on A, writes `docs/security/VULN_WAIVERS.md` with the four CVE ids, waived-by, date, exposure analysis and revisit triggers.
-- [ ] **Step 2:** Push on `feat/m3-exchanges`, confirm CI green on PR #7, commit `chore: waive orjson transitive CVEs with review date (M3 D0)` (or the corresponding Option B/C message).
+Both steps keep `working-directory: backend`. `docs/security/VULN_WAIVERS.md` carries the four CVE ids, waived-by (owner), date (2026-12-21), exposure analysis (no direct use; ccxt uses orjson only to parse exchange HTTP responses over TLS; a crafted payload requires a compromised exchange endpoint or an attacker inside the exchange's TLS), review date 2027-01-31, and revisit triggers (ccxt pin bumped, upstream orjson patch released, a new CVE on orjson). Do **not** downgrade orjson.
+
+- [x] **Step 1 (2026-12-21):** CI step replaced and waiver guards added; `docs/security/VULN_WAIVERS.md` written.
+- [ ] **Step 2:** Push on `feat/m3-exchanges`, confirm CI green on PR #7, commit `chore: waive orjson transitive CVEs with review date (M3 D0)`.
 
 ### Task 10a: `live_requests` queue, worker loop, member routes
 
@@ -376,16 +390,19 @@ Controller's recommendation: **Option A** is the only clean path on the facts I 
 **Claim and transition protocol:**
 - Atomic claim: `find_one_and_update({_id: id, state: "queued"}, {$set: {state: "claimed", claim: {...}, updated_at: $$NOW}})` with a fresh `claim.token`
 - Every transition thereafter is a CAS on `(_id, state, claim.token)`. A stale worker whose CAS fails must return immediately; it must not open an adapter, make any network call or write any order transition
-- Lease expiry (`lease_until < $$NOW` while `state == "claimed"` and the worker is gone) returns the request to `queued`. This is safe because the worker has not yet reached the network send; see the orphan sweep for crashes after the send
+- Lease expiry (`lease_until < $$NOW` while `state == "claimed"` and the worker is gone) handling splits on whether the lost worker reached the network send:
+  - If the queue row's `live_order_id` is **null**, the worker had not yet created the order row. Requeue: `state = queued`, clear the claim. A second worker picks it up and begins from check 1. **No order was ever sent.**
+  - If the queue row's `live_order_id` is **not null**, the worker had already created the order row and may have sent. **Never requeue.** The request ends `state = failed`, `reason_code = "worker_lost"`, and is never re-run. The APPROVED-orphan sweep and the unknown-order resolver own that order from here. Asserted by `test_lease_expiry_with_order_row_never_requeues` and `test_requeued_request_creates_at_most_one_order`
 - At most one in-flight request per member: the claim scan selects `(user_id, state: "queued")` with a per-member cursor; if that member has any `claimed` request, skip
 
 **Worker check order after claim (before any I/O):**
 1. `settings.LIVE_TRADING_ENABLED` and `LiveTradingGateV2` approval (same as today's manual route)
-2. Global halt lookup (fail closed on Mongo error)
-3. Member halt lookup (fail closed)
-4. Adapter has a name: `CredentialLoaderV2.adapter_for(user_id)` returns an adapter whose `adapter_name` is a non-empty string; otherwise set `state = failed`, `reason_code = "adapter_name_missing"`, zero adapter calls (Batch C gate minor m1)
-5. `NoActiveCredential` (raised by the credential loader): `state = failed`, `reason_code = "no_active_credential"`, zero adapter calls — asserted by a dedicated test
-6. Only then enter the existing live order flow under the member's `live_limits:{user_id}` lock (Task 2)
+2. `COINBASE_LIVE_ORDER_KILL_SWITCH` env kill switch (default ON). Enforced here in the shared member live-submit path rather than only inside the old operator adapter, so the switch covers per-member orders from the first day of 10a. `state = failed`, `reason_code = "kill_switch_on"`, zero adapter calls. Asserted by `test_member_live_order_refused_when_kill_switch_on`. Task 12 Step 1 later confirms that nothing else depended on the old adapter's local read of this env var
+3. Global halt lookup (fail closed on Mongo error)
+4. Member halt lookup (fail closed)
+5. Adapter has a name: `CredentialLoaderV2.adapter_for(user_id)` returns an adapter whose `adapter_name` is a non-empty string; otherwise set `state = failed`, `reason_code = "adapter_name_missing"`, zero adapter calls (Batch C gate minor m1)
+6. `NoActiveCredential` (raised by the credential loader): `state = failed`, `reason_code = "no_active_credential"`, zero adapter calls — asserted by a dedicated test
+7. Only then enter the existing live order flow under the member's `live_limits:{user_id}` lock (Task 2)
 
 **Adapter error hierarchy wired into `LiveTradingServiceV2`:**
 - Member adapters expose `create_market_order(symbol, side, size, client_order_id) -> OrderResult`
@@ -416,7 +433,9 @@ Controller's recommendation: **Option A** is the only clean path on the facts I 
 
 **Carries folded in (named for the reviewer):** Batch B gate carry (AdapterAuthErrorAfterSend live wiring + held-path NoActiveCredential), Batch C gate m1 (adapter_name begin check), Batch C gate m3 (ccxt create_market_order bounded), Task 3 M4 (held-path data).
 
-- [ ] **Step 1: Write the tests (red first).**
+**Test fidelity note (owner, 2026-12-21).** The FakeDB used in unit tests supports only `$set`, `$inc`, `$setOnInsert`, `$unset` and `$addToSet`. It has **no** `$$NOW` pipeline updates and **no** real atomicity, so claim/CAS semantics can appear safe on a fake that happens to serialize everything. The CI `backend-tests` job already starts a `mongo:7` service; add real-Mongo tests there for every atomicity claim, skipped locally when no `MONGO_URL` is set. The claim/lease logic must work identically on real Mongo and the fake without changing production semantics.
+
+- [ ] **Step 1: Write the tests (red first).** Unit-level (FakeDB):
   - `test_member_live_preview_uses_their_own_adapter`
   - `test_member_without_an_active_key_gets_409`
   - `test_queued_order_is_placed_by_the_worker_with_limits_applied`
@@ -430,12 +449,22 @@ Controller's recommendation: **Option A** is the only clean path on the facts I 
   - `test_duplicate_idempotency_key_same_and_different_params`
   - `test_poll_other_users_request_is_404`
   - `test_live_order_refused_when_adapter_has_no_name`
-  - `test_kill_switch_and_halt_rechecked_at_claim`
+  - `test_member_live_order_refused_when_kill_switch_on` (env kill switch, check 2)
+  - `test_halt_rechecked_at_claim` (global and member halt, check 3-4; replaces the ambiguous `test_kill_switch_and_halt_rechecked_at_claim`)
+  - `test_lease_expiry_with_order_row_never_requeues` (lease expires after the worker wrote `live_order_id`; request ends `failed`/`worker_lost`, zero requeues)
+  - `test_requeued_request_creates_at_most_one_order` (lease expires BEFORE the worker wrote `live_order_id`; a second worker produces exactly one order row)
   - `test_approved_orphan_becomes_unknown_and_blocks_then_resolves` (crash injected between `create_order` return and `_record_unknown_outcome`)
-  - **Fault-injection tests** stating the expected end state for a crash at each of: enqueue → claim (expected: `state=queued`, no order row); claim → submit (expected: lease expires, request returns to `queued`, no order row); send → booking (expected: `APPROVED`-orphan sweep flips to `SUBMIT_UNKNOWN` after 120 s, member halted, resolver completes)
-- [ ] **Step 2:** Push the red tests alone, link the failing CI run id.
-- [ ] **Step 3:** Implement. Push, confirm green, and commit `feat: live routes act on the caller's own key through a queued worker (M3 task 10a)` with the `Failing first:` line.
-- [ ] **Step 4: Review gate for Task 10a.** Stop. Owner approves before Task 10b.
+  - `test_orphan_sweep_racing_a_live_worker_does_not_double_send` (the sweep flips `APPROVED → SUBMIT_UNKNOWN` while a slow live worker is still sending; the worker's later transition fails closed, the resolver's lookup resolves the order, `create_order` was called exactly once)
+  - **Fault-injection tests** stating the expected end state for a crash at each of: enqueue → claim (expected: `state=queued`, no order row); claim → submit **before** `live_order_id` is written (expected: lease expires, request requeues, next worker sends exactly once); claim → submit **after** `live_order_id` is written (expected: request ends `failed`/`worker_lost`, APPROVED-orphan sweep flips the order to `SUBMIT_UNKNOWN` after 120 s, resolver completes); send → booking (expected: same as above)
+- [ ] **Step 2: Real-Mongo tests on the CI `mongo:7` service** (skipped locally when `MONGO_URL` is unset):
+  - `test_two_concurrent_claims_exactly_one_winner_mongo` (two workers call the claim CAS on the same queued row; exactly one wins, the loser's CAS fails cleanly without touching the network)
+  - `test_stale_claim_token_cas_fails_mongo` (a worker whose `claim.token` was rotated by a lease-expiry sweep cannot transition the row)
+  - `test_two_workers_one_request_single_send_mongo` (end-to-end: two workers race on one queued request; exactly one `create_order` call is observed)
+- [ ] **Step 3:** Push the red tests alone, link the failing CI run id.
+- [ ] **Step 4:** Implement. Push, confirm green, and commit `feat: live routes act on the caller's own key through a queued worker (M3 task 10a)` with the `Failing first:` line.
+- [ ] **Step 5: Review gate for Task 10a.** Stop. Owner approves before Task 10b.
+
+**Carry absorbed (owner 2026-12-21, from T7-m6):** add an overall time bound on the startup resolver pass (the APPROVED-orphan sweep adds work to that same pass). Covered in the resolver changes above; the bound is `settings.RESOLVER_STARTUP_BUDGET_SECONDS` (default 120), after which remaining orders stay in their current state for the next pass. Asserted by `test_resolver_startup_pass_is_bounded`.
 
 ### Task 10b: Admin resolve for stuck `coinbase_advanced` unknown orders
 
@@ -478,6 +507,8 @@ Controller's recommendation: **Option A** is the only clean path on the facts I 
   - `test_alert_failure_does_not_roll_back_the_resolve`
 - [ ] **Step 2:** Push the red tests, link the failing CI run id, implement, commit `feat: admin resolve for stuck coinbase_advanced unknown orders with post-resolve BUY scan (M3 task 10b)` with the `Failing first:` line.
 - [ ] **Step 3: Review gate for Task 10b.** Stop. Owner approves before Task 11.
+
+**Carry absorbed (owner 2026-12-21, from T8-m5):** the Task 8 requirement reason "reconcile before release" is now enforced here — the unknown-outcome halt is released **only** when the post-resolve BUY scan is clean (above). Asserted by `test_clean_scan_releases_the_unknown_halt` and by the halt-stays-on-unrecorded case.
 
 ### Task 11: Market data moves to the adapter
 
@@ -536,6 +567,8 @@ Five steps in order. Each step is a separate commit.
 
 **Step 4 — Deferred-minor triage (one fix pass only).** The full backlog is below with the controller's proposed triage. Owner vetoes individual rows before the fix pass. "Safety-adjacent" = order placement, credentials, halts, secret logging, money math. Default: safety-adjacent fix now; everything else defer to M4.
 
+**Re-evaluate the table after Step 3 lands.** Task 12 Step 3 deletes `coinbase_live_execution_adapter_v2.py` and `coinbase_readonly_adapter_v2.py`. Before the Step 4 fix pass opens, walk the table row by row and drop any row whose code no longer exists — in particular T7-m8 (operator fill `filled_at` lives in the deleted operator adapter) and, pending the Step 2 cleanup diff, probably T3-m5 (raw old-adapter HTTP body text in the new `logger.exception` calls that Step 2 removes). A row only stays if its symptom survives Step 3.
+
 The controller's proposed triage (owner, please veto or confirm each row before Step 4 opens):
 
 | Id | From | Finding (one line) | Safety-adjacent | Proposed |
@@ -561,7 +594,7 @@ The controller's proposed triage (owner, please veto or confirm each row before 
 | T3-m7 | Task 3 | Status-mapping tests thin (canceled/expired/rejected, mismatched clientOrderId, duplicate ids) | No | Defer |
 | T3-m8 | Task 3 | `ExchangeAdapter` protocol omits `adapter_name` | Yes (routing) | Fix now (covered by Task 10a step 4) |
 | T4-m1 | Task 4 | `CcxtAdapterV2` construction error could echo key text; worker must wrap factory errors | Yes (secrets) | Fix now |
-| T5-m1 | Task 5 | Any other exception counts as unavailable (stricter: checker bug ends in suspension); other T5 M1-M9 polish | Partial | Fix the stricter-suspension item; defer the rest |
+| T5-m1 | Task 5 | Checker-side exceptions all count as `unavailable` and end in suspension (stricter); other T5 M1-M9 polish | Partial | Keep the fail-closed suspension; only add a distinct `checker_error` alert that fires when the suspension reason is an unexpected checker-side exception (so operators can tell checker bugs from real exchange outages). Defer the rest |
 | T6-m2 | Task 6 | M2 capacity CRITICAL log repeats every 5 s poll | No | Defer |
 | T6-m4 | Task 6 | Member alert text "Check your exchange key" for `not_paper` / `credential_check_unavailable` | No (copy) | Defer |
 | T6-m6 | Task 6 | Zero price now alerts instead of 0.0 | No (log shape) | Defer (document) |
@@ -570,23 +603,21 @@ The controller's proposed triage (owner, please veto or confirm each row before 
 | T6-r3 | Task 6 rereview 3 | Cancellation during `engine.stop()` leaves that engine removed from `bot_engines` so a retried stop skips it | Yes (concurrency) | Fix now |
 | T7-m3 | Task 7 | `"failed" → rejected` only adapter-tested | No (coverage) | Defer |
 | T7-m5 | Task 7 | Admin lookup query duplicated in three places | No | Defer |
-| T7-m6 | Task 7 | No overall bound on the startup resolver pass | Yes (safety) | Fix now |
 | T7-m7 | Task 7 | `live_trading_service_v2.py` > 215 lines added | No (size) | Defer |
 | T7-m8 | Task 7 | Operator fill `filled_at` falls back to `now()` | Yes (audit) | Fix now |
 | T8-m1 | Task 8 | The 45 s budget bounds the lookup, not bookings under the lock (needs >15 s Mongo stall) | Yes (safety) | Fix now |
 | T8-m2 | Task 8 | Lock hold scales with members on the operator group | Yes (safety) | Fix now |
 | T8-m3 | Task 8 | An unbooked filled unknown sell causes a false gap halt (stricter) | Yes (safety, stricter) | Defer (document) |
 | T8-m4 | Task 8 | Operator-credential-less deployments alert hourly forever | No | Defer (document, the operator key is gone after Task 12 anyway) |
-| T8-m5 | Task 8 | Requirement reason promises "reconcile before release" which is not enforced | Yes (safety) | Fix now |
 | T8-m6 | Task 8 | Book re-read limited to locked members (a member first booking mid-check waits one run) | No | Defer |
 | T8-m7 | Task 8 | Fixture fidelity | No | Defer |
 | T8-m8 | Task 8 | `live_trading_service_v2.py` ~879 lines | No (size) | Defer |
 | T9-m1 | Task 9 | No paper limit caps repeat buys or trades per day — **owner-approved defer to M4** | n/a | Defer to M4 (first carry-over) |
-| T9-m2 | Task 9 | A cycle timing out between fill and booking leaves paper exposure understated | Yes (safety, paper) | Defer to M4 (grouped with T9-m1) |
+| T9-m2 | Task 9 | A cycle timing out between fill and booking leaves paper exposure understated | Yes (safety, paper) | Fix now |
 | T9-m3 | Task 9 | Un-reconciled live case (runaway capped at 1 order) is untested | No (coverage) | Defer |
 | T9-m4 | Task 9 | Halt check runs before the lock (one paper order can slip in a short gap) | Yes (paper safety) | Fix now |
 | T9-m5 | Task 9 | Test structure: cross-file import, wall-clock waits, no halt created mid-run | No | Defer |
-| BC-m2 | Batch C gate | Embedded `BotManager` (`RUNTIME_ROLE=all` or debug) runs neither the resolver nor the reconciler | Yes (deploy safety) | Fix now (deploy doc + startup refusal in that mode) |
+| BC-m2 | Batch C gate | Embedded `BotManager` (`RUNTIME_ROLE=all` or debug) runs neither the resolver nor the reconciler | Yes (deploy safety) | Fix now: refuse live order handling entirely when `RUNTIME_ROLE=all` (the live submit path rejects with a clear `runtime_role_invalid_for_live` error and the worker startup refuses to come up in that mode if `LIVE_TRADING_ENABLED=true`). Deploy doc updated to require the split `web` + `worker` roles for any live-enabled deployment |
 
 After the owner's confirmation, Step 4 is **one** fix pass covering only the rows marked "Fix now". Each row ships as its own commit titled `fix: <row id> <short desc> (M3 task 12 step 4)` with a red-first test for each.
 
@@ -605,4 +636,3 @@ After the owner's confirmation, Step 4 is **one** fix pass covering only the row
 ## After M3 (M4 carry-overs)
 
 - **T9-m1** (paper daily-notional / orders-per-day cap for the always-flip pattern). Owner-approved defer to M4 on 2026-12-20. **First M4 carry-over.**
-- **T9-m2** (paper exposure undercount on a cycle timing out between fill and booking). Grouped with T9-m1 because the fix lives in the same paper risk layer M4 adds.
