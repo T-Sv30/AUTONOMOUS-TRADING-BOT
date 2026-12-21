@@ -13,7 +13,9 @@
 
 **Spec:** `docs/superpowers/specs/2026-11-24-premium-upgrade-design.md`, section "Milestone 3: Exchanges via ccxt". This plan also draws on the M2 architecture review of 2026-11-29 and the owner's decisions recorded below.
 
-**Status:** Approved. The owner approved all 7 decisions below and Batch A execution on 2026-11-29. PR #5 and PR #6 are merged (main 6d2b4d1).
+**Status:** Approved. The owner approved all 7 decisions below and Batch A execution on 2026-11-29. PR #5 and PR #6 are merged (main 6d2b4d1). Batches A-C are complete on `feat/m3-exchanges` at `b9ee25d` and are open as draft PR #7. Batch D is approved 2026-12-21 and expanded below; the owner's three open items (D0 orjson strategy, state-name confirmation, Task 12 triage table) are captured as noted.
+
+**Batch D architecture rule (owner, 2026-12-21).** `live_order_transitions` (hash-chained, unique on `(order_id, sequence)`), `live_halts`, the unknown-order resolver and the pre-submit block stay the *only* source of order-outcome truth. The new `live_requests` collection is a thin queue of pending route calls and *never* duplicates order state. Every outcome a member or admin sees is projected from the transitions log plus the halt and credential rows, not from queue fields.
 
 ## Opening: what must exist before any per-member live trading
 
@@ -323,42 +325,284 @@ These are the plan's own calls. The owner approved all 7 on 2026-11-29.
 
 ---
 
-## Batch D: routes and market data (Tasks 10 to 12)
+## Batch D: routes and market data (Tasks D0, 10a, 10b, 11, 12)
 
-### Task 10: Live routes use the caller's own key
+Branch stays on `feat/m3-exchanges` at head `b9ee25d`. No restack. PR #7 stays draft. Each task stops at its own review gate; nothing is merged until Task 12 Step 5.
+
+### Task D0: Unblock CI (orjson transitive CVEs)
+
+CI on `b9ee25d` is red. Only the "Backend lint, security, and dependency audit" job fails: `pip-audit` reports `orjson 3.13.0` with PYSEC-2026-4403..4406, no upstream fix. `orjson` is a transitive dependency of `ccxt==4.5.95` (hard pin `orjson<4,>=3.11.9` in ccxt's own setup metadata). It is not in `backend/requirements.txt`; no `import orjson` exists anywhere under `backend/`. "Safety only gets stricter": the owner chooses the strategy before Task 10a begins.
+
+**Read-only investigation (done 2026-12-21, controller):**
+- (a) `pipdeptree -r -p orjson` is blocked on this environment (numpy/pydantic-core fail to build on Termux Python 3.14). CI log confirms the dependency chain: `orjson ← ccxt==4.5.95`.
+- (b) `grep -rn orjson backend --include=*.py`: zero matches. Backend code never imports orjson directly.
+- (c) Option C feasibility: ccxt declares `orjson<4,>=3.11.9` as a hard install dependency. pip refuses to install ccxt without a matching orjson. Option C therefore reduces to Option B (fork ccxt or patch setup metadata).
+
+**Options presented to the owner (pick one before Task 10a):**
+
+| Option | What it does | Cost | Residual risk |
+| --- | --- | --- | --- |
+| A | `pip-audit --ignore-vuln PYSEC-2026-4403 PYSEC-2026-4404 PYSEC-2026-4405 PYSEC-2026-4406` in CI, with a written waiver in `docs/security/VULN_WAIVERS.md` carrying (i) exposure analysis: no direct use in backend code; ccxt uses orjson only to parse exchange HTTP responses over TLS, so a payload must come from a compromised exchange endpoint; (ii) review date 2027-01-31; (iii) revisit triggers (ccxt pin bumped, upstream patch released, a new CVE added) | Lowest; one CI flag + 1 markdown file; no runtime change | 4 CVEs stay unfixed in the dep; mitigated by no direct use and TLS-only payload path |
+| B | Maintained fork of ccxt that drops the orjson pin or bundles a patched orjson | Ongoing fork maintenance; not justified without a specific fork the owner trusts | Fork rot; misses upstream fixes |
+| C | Remove orjson by patching ccxt's declared deps | Blocked: ccxt pins orjson as a hard runtime dep; equivalent to Option B |
+
+Controller's recommendation: **Option A** is the only clean path on the facts I have. Owner must pick and the plan is updated accordingly before 10a dispatch.
+
+- [ ] **Step 1:** Owner picks A / B / C. Controller adds the chosen change to CI (`.github/workflows/ci.yml`) and, on A, writes `docs/security/VULN_WAIVERS.md` with the four CVE ids, waived-by, date, exposure analysis and revisit triggers.
+- [ ] **Step 2:** Push on `feat/m3-exchanges`, confirm CI green on PR #7, commit `chore: waive orjson transitive CVEs with review date (M3 D0)` (or the corresponding Option B/C message).
+
+### Task 10a: `live_requests` queue, worker loop, member routes
+
+**Scope rule (owner, 2026-12-21).** `live_order_transitions` + `live_halts` + the resolver + the pre-submit block stay the sole order-outcome truth. The queue only carries *which route call to run next* and *where to find its outcome*; it never names an order state.
 
 **Files:**
-- Modify: `backend/services/scope_enforcement_middleware_v2.py` (remove the M2 admin-only rule for members who have an active credential), `backend/services/live_trading_service_v2.py` and `backend/services/live_readonly_service_v2.py` (take an adapter from `CredentialLoaderV2` for the caller), `backend/api_routes_v3.py`
-- Test: update `test_operator_key_routes_admin_only.py` into `test_live_routes_per_member.py`
+- Create: `backend/services/live_request_queue_v2.py` (model + CAS helpers), `backend/services/live_request_worker_v2.py` (claim/execute loop), `backend/services/adapter_errors.py` (if the hierarchy is not already consolidated for M3)
+- Modify: `backend/services/scope_enforcement_middleware_v2.py` (remove the M2 admin-only rule for members who have an active credential, add the queue read route), `backend/services/live_trading_service_v2.py` (handle the new adapter error hierarchy), `backend/services/live_readonly_service_v2.py` (take an adapter from `CredentialLoaderV2.adapter_for(caller)`), `backend/api_routes_v3.py` (POST → 202 + request id; new poll route), `backend/services/unknown_order_resolver_v2.py` (APPROVED-orphan sweep), `backend/services/ccxt_adapter_v2.py` (post-send timeout mapping), `backend/worker.py` (run the queue loop and the orphan sweep)
+- Test: rewrite `test_operator_key_routes_admin_only.py` into `test_live_routes_per_member.py`; new `test_live_request_queue.py`, `test_live_request_worker.py`, `test_approved_orphan_resolver.py`, `test_ccxt_create_market_order_bound.py`
 
-**Interfaces:**
-- The API cannot open keys. Live route calls are therefore queued as `live_requests` documents for the worker, which places them through the member's adapter, and the API polls the result. The first-version contract:
-  - `POST` returns 202 with a request id.
-  - `GET /api/live-trading/requests/{id}` returns the outcome.
-  - The approval challenge is verified in the API before the request is queued.
-- The operator's global `COINBASE_EXCHANGE_*` key is no longer used by any route. It is removed from settings in Task 12.
+**Interfaces (`live_requests` document):**
+- `id` (uuid4, string), `user_id`, `kind` (`"place_market_buy"` | `"place_market_sell"` | `"preview"`), `params` (never carries secrets; the member's adapter is looked up at claim time via `CredentialLoaderV2`, not referenced by key id in `params`)
+- `idempotency_key` (string), `client_order_id` (uuid4, generated and persisted at enqueue so a duplicate enqueue reuses the same order id)
+- `state` ∈ `queued | claimed | done | failed`; `reason_code` on `failed`
+- `live_order_id` filled when the worker transitions the order to `APPROVED`; the queue state is a *link* to the order, not a copy of it
+- `claim: {token: uuid4, worker_id, lease_until}` written atomically by the claim CAS; `lease_until` uses DB server time (`$$NOW`)
+- `created_at`, `updated_at`
 
-- [ ] **Step 1: Write the tests.**
-  - `test_member_live_preview_uses_their_own_adapter`.
-  - `test_member_without_an_active_key_gets_409`.
-  - `test_queued_order_is_placed_by_the_worker_with_limits_applied`.
-  - `test_member_cannot_read_another_members_live_request`, which the isolation suite also classifies.
-- [ ] **Step 2:** Push the tests alone, confirm the red, implement, and commit `feat: live routes act on the caller's own key through the worker (M3 task 10)` with the `Failing first:` line.
+**Indexes:**
+- Unique `(user_id, idempotency_key)`: same key + byte-identical `params` returns the original id; same key + different `params` returns 409 at enqueue
+- `(state, lease_until)` for the worker's claim scan
+- `(user_id, id)` for the poll route
+
+**Claim and transition protocol:**
+- Atomic claim: `find_one_and_update({_id: id, state: "queued"}, {$set: {state: "claimed", claim: {...}, updated_at: $$NOW}})` with a fresh `claim.token`
+- Every transition thereafter is a CAS on `(_id, state, claim.token)`. A stale worker whose CAS fails must return immediately; it must not open an adapter, make any network call or write any order transition
+- Lease expiry (`lease_until < $$NOW` while `state == "claimed"` and the worker is gone) returns the request to `queued`. This is safe because the worker has not yet reached the network send; see the orphan sweep for crashes after the send
+- At most one in-flight request per member: the claim scan selects `(user_id, state: "queued")` with a per-member cursor; if that member has any `claimed` request, skip
+
+**Worker check order after claim (before any I/O):**
+1. `settings.LIVE_TRADING_ENABLED` and `LiveTradingGateV2` approval (same as today's manual route)
+2. Global halt lookup (fail closed on Mongo error)
+3. Member halt lookup (fail closed)
+4. Adapter has a name: `CredentialLoaderV2.adapter_for(user_id)` returns an adapter whose `adapter_name` is a non-empty string; otherwise set `state = failed`, `reason_code = "adapter_name_missing"`, zero adapter calls (Batch C gate minor m1)
+5. `NoActiveCredential` (raised by the credential loader): `state = failed`, `reason_code = "no_active_credential"`, zero adapter calls — asserted by a dedicated test
+6. Only then enter the existing live order flow under the member's `live_limits:{user_id}` lock (Task 2)
+
+**Adapter error hierarchy wired into `LiveTradingServiceV2`:**
+- Member adapters expose `create_market_order(symbol, side, size, client_order_id) -> OrderResult`
+- `AdapterUnknownOutcome` (pre- or post-send): call `_record_unknown_outcome` — create the unknown-outcome halt *first*, then transition `APPROVED → SUBMIT_UNKNOWN` (allowed by the existing enum, line 49/51 of `live_order_state_service_v2.py`)
+- `AdapterAuthErrorAfterSend` (Batch B carry): handled as `AdapterUnknownOutcome` for order-state purposes *and* fires the credential suspension path even when the breaker is holding. The held-path `NoActiveCredential` from a concurrent sweep is caught and surfaced as `reason_code = "no_active_credential"` (Batch B gate deferred minor)
+- `AdapterAuthError` (pre-send) → `state = failed`, `reason_code = "auth_rejected"`, no order written
+- `AdapterUnavailable` (pre-send) → `state = failed`, `reason_code = "exchange_unavailable"`
+- `AdapterError` (pre-send) → `state = failed`, `reason_code = "exchange_error"`
+- **Never retry `create_order` at any layer**: the worker calls it exactly once per request; a `TimeoutError` or any adapter exception is the final outcome for that request. Asserted by `test_create_order_never_retried`
+
+**Timeout structure inside `CcxtAdapterV2.create_market_order`:**
+- `load_markets` keeps its own pre-send 10 s ccxt timeout (pre-send failure = nothing sent)
+- Wrap the post-send block (the `create_order` call itself and the response parse) with `async with asyncio.timeout(min(settings.LIVE_ORDER_TIMEOUT_SECONDS, 30)):` **inside** the adapter; map `TimeoutError` to `AdapterUnknownOutcome` right there
+- **Do not use an outer `wait_for`.** An outer `wait_for` raises `CancelledError` inside the adapter, which `except Exception` does not catch and which bypasses the unknown-outcome mapping
+- Budget invariant: the post-send budget plus the pre-send `load_markets` (10 s) stays under ~40 s so at least 20 s of the member's 60 s `live_limits` lock remain for fill booking
+- `LIVE_ORDER_TIMEOUT_SECONDS` is capped at 30 at config load; a value above 30 fails startup (Batch A gate carry + Batch C gate m3)
+
+**APPROVED-orphan sweep (new gap the owner identified).** Between `APPROVED` and `SUBMIT_UNKNOWN`/`SUBMITTED`, a crash or redeploy after send leaves the order stuck in `APPROVED` with a `client_order_id`, which blocks the member's live limits forever and is invisible to today's unknown-order resolver (which scans `SUBMIT_UNKNOWN`). In the resolver:
+- Treat any non-dry-run order in state `APPROVED` with a `client_order_id` and no transition for > 120 s (configurable `APPROVED_ORPHAN_SECONDS`, default 120) as unknown
+- Create the unknown-outcome halt, transition `APPROVED → SUBMIT_UNKNOWN` (allowed by the enum), alert the member and admins, then the normal resolve path applies on the next pass
+- Asserted end-to-end by `test_approved_orphan_becomes_unknown_and_blocks_then_resolves`: crash is injected between adapter send and `_record_unknown_outcome`; after `APPROVED_ORPHAN_SECONDS` the resolver halts the member, and once a trade appears via `fetch_order_by_client_id` the order resolves
+
+**Poll route `GET /api/live-trading/requests/{id}`:**
+- Scope-enforced to the owner: a request whose `user_id` is not the caller returns 404 (never 403, to avoid leaking existence); admins can read any
+- Response fields only: `{id, kind, state, reason_code (nullable), live_order_id (nullable), order_state (nullable, projected from the transitions log), created_at, updated_at}`. Never `claim`, never credential refs, never raw exchange text
+- Reuses the existing `rate_limit_v2` with the same bucket as other live routes
+- Reuses the existing live-route error redaction
+
+**Carries folded in (named for the reviewer):** Batch B gate carry (AdapterAuthErrorAfterSend live wiring + held-path NoActiveCredential), Batch C gate m1 (adapter_name begin check), Batch C gate m3 (ccxt create_market_order bounded), Task 3 M4 (held-path data).
+
+- [ ] **Step 1: Write the tests (red first).**
+  - `test_member_live_preview_uses_their_own_adapter`
+  - `test_member_without_an_active_key_gets_409`
+  - `test_queued_order_is_placed_by_the_worker_with_limits_applied`
+  - `test_member_cannot_read_another_members_live_request` (isolation suite also classifies)
+  - `test_queued_order_rejected_on_held_auth_error`
+  - `test_no_active_credential_rejects_with_zero_adapter_calls`
+  - `test_create_market_order_bounded_under_the_lock` (asserts BOTH the time bound AND `TimeoutError → AdapterUnknownOutcome → SUBMIT_UNKNOWN + halt`)
+  - `test_create_order_never_retried` (asserts one adapter call on timeout)
+  - `test_stale_worker_cannot_submit_after_lease_loss`
+  - `test_two_workers_one_request_single_send`
+  - `test_duplicate_idempotency_key_same_and_different_params`
+  - `test_poll_other_users_request_is_404`
+  - `test_live_order_refused_when_adapter_has_no_name`
+  - `test_kill_switch_and_halt_rechecked_at_claim`
+  - `test_approved_orphan_becomes_unknown_and_blocks_then_resolves` (crash injected between `create_order` return and `_record_unknown_outcome`)
+  - **Fault-injection tests** stating the expected end state for a crash at each of: enqueue → claim (expected: `state=queued`, no order row); claim → submit (expected: lease expires, request returns to `queued`, no order row); send → booking (expected: `APPROVED`-orphan sweep flips to `SUBMIT_UNKNOWN` after 120 s, member halted, resolver completes)
+- [ ] **Step 2:** Push the red tests alone, link the failing CI run id.
+- [ ] **Step 3:** Implement. Push, confirm green, and commit `feat: live routes act on the caller's own key through a queued worker (M3 task 10a)` with the `Failing first:` line.
+- [ ] **Step 4: Review gate for Task 10a.** Stop. Owner approves before Task 10b.
+
+### Task 10b: Admin resolve for stuck `coinbase_advanced` unknown orders
+
+**Scope rule.** No new order state is introduced. The gate did not pin `stuck_unknown_resolved_rejected`; per the owner's pre-authorized fallback, the resolve is a transition `SUBMIT_UNKNOWN → FAILED` with metadata `{resolution: "admin_attested_not_placed", actor, reason}`. The existing enum allows that transition (line 51 of `live_order_state_service_v2.py`).
+
+**Files:**
+- Modify: `backend/api_routes_v3.py` (add `POST /api/admin/live-requests/{id}/resolve`), `backend/services/unknown_order_resolver_v2.py` or a sibling service module (new `admin_resolve_stuck_unknown`), `backend/services/live_trading_service_v2.py` (post-resolve BUY scan helper), `backend/services/ccxt_adapter_v2.py` (new `fetch_my_trades(symbol, since)` method and its `MemberAdapter` counterpart)
+- Test: `backend/tests/test_admin_resolve_stuck_unknown.py`, additions to `test_isolation_suite.py`
+
+**Admin route `POST /api/admin/live-requests/{id}/resolve`:**
+- Admin scope only, non-admin → 403
+- Acts on the ORDER linked by the request's `live_order_id` through a service method that takes the member's `live_limits:{user_id}` lock — never transition outside that lock
+- Preconditions, each returning 409 otherwise:
+  - Order state is `SUBMIT_UNKNOWN`
+  - Exchange is `coinbase_advanced` (Kraken resolves automatically; coinbase_exchange_v2 is retired in Task 12 and the operator will drain it first)
+  - At least `settings.UNKNOWN_ORDER_GRACE_SECONDS` (15 min today) since the `SUBMIT_UNKNOWN` transition's `created_at` — the same `_grace_over` clock the resolver uses
+- Body shape: `{reason: str (1..500), operator_checked_exchange: bool (must be true)}`. Empty `reason` or missing attestation → 422
+- Effect: transition `SUBMIT_UNKNOWN → FAILED` with metadata `{resolution: "admin_attested_not_placed", actor, reason}`. Compare-and-set on the transitions log's `(order_id, sequence)` so a concurrent second resolve is 409
+- `create_order` is **never** re-sent (asserted by `test_resolve_zero_create_calls`)
+- Audit row on the admin-visible log collection: `{actor, request_id, order_id, previous_state, new_state, reason, client_ip, attestation}`. The `reason` text never flows into alerts or external logs
+- Alerts fire AFTER the commit of the transition; a failing alert never rolls back the resolve (critical member + admin alert that the stuck unknown was admin-attested as not placed)
+
+**Post-resolve BUY safety scan.** Task 8 treats `exchange_balance > ledger` as external balance (allowed), so an unbooked filled BUY would stay invisible. After a resolve on a `place_market_buy` request:
+- Worker performs **one** bounded `fetch_my_trades(symbol, since = unknown_at - 5 min)` through the member's adapter
+- Any trade returned on that symbol and side (`buy`) not already present in the live book → write a `reconciliation_required` requirement + a member halt `reason="unrecorded_trade"` + critical admin alert
+- Release the member's unknown-outcome halt **only** when the scan is clean; otherwise the halt stays and the admin must triage the requirement
+- `fetch_my_trades` is bounded by the adapter's post-send timeout (same budget as `create_market_order`)
+
+- [ ] **Step 1: Write the tests (red first).**
+  - `test_stuck_unknown_admin_resolve_only_after_15_min` (frozen clock 14:59 → 409, 15:01 → 200)
+  - `test_resolve_on_non_unknown_state_is_409`
+  - `test_resolve_on_non_coinbase_advanced_exchange_is_409`
+  - `test_resolve_twice_is_409`
+  - `test_resolve_without_attestation_is_422`
+  - `test_resolve_with_empty_reason_is_422`
+  - `test_resolve_by_non_admin_is_403`
+  - `test_resolve_zero_create_calls`
+  - `test_unrecorded_filled_buy_after_resolve_halts_the_member`
+  - `test_clean_scan_releases_the_unknown_halt`
+  - `test_alert_failure_does_not_roll_back_the_resolve`
+- [ ] **Step 2:** Push the red tests, link the failing CI run id, implement, commit `feat: admin resolve for stuck coinbase_advanced unknown orders with post-resolve BUY scan (M3 task 10b)` with the `Failing first:` line.
+- [ ] **Step 3: Review gate for Task 10b.** Stop. Owner approves before Task 11.
 
 ### Task 11: Market data moves to the adapter
 
 **Files:**
-- Modify: `backend/services/market_data_service.py` (the `live` source reads tickers and candles through a public, keyless `CcxtAdapterV2`, and `simulated` and `replay` are unchanged)
+- Modify: `backend/services/market_data_service.py` (the `live` source reads tickers and candles through a public, keyless `CcxtAdapterV2`), `backend/services/bot_engine.py` (message hygiene), `backend/worker.py` + `backend/services/bot_manager.py` (startup budget check)
 - Test: `backend/tests/test_market_data_via_adapter.py`
 
-- [ ] **Step 1: Write the tests.**
-  - `test_live_source_reads_bid_and_ask_through_the_adapter`.
-  - `test_candles_seen_are_stored_for_replay`.
-  - `test_adapter_unavailable_raises_market_data_unavailable`.
-- [ ] **Step 2:** Implement. Push, confirm green, and commit `refactor: market data through the exchange adapter (M3 task 11)`.
+**Assumption pinned in the plan:** market data comes from one public exchange (the operator's chosen venue, default Coinbase Advanced) while execution happens on each member's own exchange. The two can diverge; the live-order side is still priced by the member's own exchange bid/ask inside the live path.
 
-### Task 12: Remove the operator key and open the PR
+**Shared adapter model.** One shared public keyless `CcxtAdapterV2` per public-exchange data source (not one per member). `enableRateLimit` already on, `load_markets` cached. Each symbol is fetched once per cycle and the result is shared across every bot that subscribes to it. `simulated` and `replay` sources are unchanged; candles seen on the `live` source are still stored for replay.
 
-- [ ] **Step 1:** Remove `COINBASE_EXCHANGE_*` from settings, `.env.example` and the docs, along with the old hand-written Coinbase execution adapter once nothing imports it. Run the import validation test.
-- [ ] **Step 2:** Update `docs/CONFIGURATION.md` ("Upgrading to M3"), `ARCHITECTURE.md` and `docs/DEPLOY_RAILWAY.md`. The KMS launch blocker stays listed.
-- [ ] **Step 3:** Run the final whole-branch review and one fix pass. Mark the PR ready. Do not merge.
+**Concurrency and budget.** All symbols in one cycle are fetched concurrently (`asyncio.gather`). Per-symbol timeout = `min(settings.MARKET_DATA_TIMEOUT_SECONDS, remaining_cycle_budget)`. Combined market-data budget inside a cycle = `CYCLE_TIMEOUT_SECONDS - 5` (5 s reserved for the order path). `MARKET_DATA_TIMEOUT_SECONDS` is 1..120 (default 10). On budget exhaustion the engine emits `market_data_failed`, skips the cycle and **never trades on stale data** — asserted. At worker and bot-manager startup, fail fast if `MARKET_DATA_TIMEOUT_SECONDS > CYCLE_TIMEOUT_SECONDS - 5` (Batch C gate m6).
+
+**Data hygiene (safety-adjacent; stricter):**
+- Closed-candle-only is already implemented; keep it and add a regression test
+- Staleness check: reject a candle whose timestamp is older than the configured max staleness; skip the cycle on reject
+- Reject `NaN`, zero and negative prices; skip the cycle on reject
+- Price-jump guard: configurable `MARKET_DATA_MAX_JUMP_PCT` (default 25%); a tick whose price moves more than that from the last accepted value is rejected and the cycle is skipped
+- `market_data_failed` logs ONLY the exception class name — not `str(exc)` and not the exception message (ccxt messages embed URLs and headers). Asserted by `test_market_data_failed_logs_class_name_only` (Batch C gate m4 + secrets constraint)
+
+- [ ] **Step 1: Write the tests (red first).**
+  - `test_live_source_reads_bid_and_ask_through_the_adapter`
+  - `test_candles_seen_are_stored_for_replay`
+  - `test_adapter_unavailable_raises_market_data_unavailable`
+  - `test_market_data_failed_logs_class_name_only` (covers both `str(exc)` and the exception message path)
+  - `test_combined_market_data_budget_within_cycle_timeout`
+  - `test_symbols_fetched_concurrently`
+  - `test_stale_or_insane_price_skips_cycle`
+  - `test_closed_candle_only_regression`
+  - `test_startup_fails_fast_if_market_data_timeout_too_large`
+- [ ] **Step 2:** Implement. Push, confirm green, and commit `refactor: market data through a shared keyless adapter with a cycle budget (M3 task 11)` with the `Failing first:` line.
+- [ ] **Step 3: Review gate for Task 11.** Stop. Owner approves before Task 12.
+
+### Task 12: Remove the operator key, triage, open PR ready
+
+Five steps in order. Each step is a separate commit.
+
+**Step 1 — Kill-switch migration (safety prework).** `COINBASE_LIVE_ORDER_KILL_SWITCH` (default ON) is read today only inside the old hand-written `coinbase_live_execution_adapter_v2.py` and in readiness reports. If that adapter is deleted before the switch is relocated, every member's live orders would silently lose the operator kill switch.
+- Enforce `COINBASE_LIVE_ORDER_KILL_SWITCH` in the shared member live-submit path (inside `LiveTradingServiceV2` before any adapter call), with `test_member_live_order_refused_when_kill_switch_on`
+- Keep the env name (so Railway variables stay valid) and keep the CI env value (so lint/security job behaves the same)
+- Commit: `feat: enforce COINBASE_LIVE_ORDER_KILL_SWITCH in the shared member live submit path (M3 task 12 step 1)`
+
+**Step 2 — Importer cleanup and constant relocation.** Before deleting `coinbase_live_execution_adapter_v2.py`:
+- Clean these non-test importers: `backend/worker.py`, `backend/api_routes_v3.py`, `backend/services/live_trading_service_v2.py`, `backend/services/live_readonly_service_v2.py`, `backend/services/live_balance_reconciler_v2.py`, `backend/services/manual_live_pilot_readiness_service_v2.py`, `backend/services/coinbase_readonly_adapter_v2.py` (which also reads `COINBASE_EXCHANGE_*` straight from `os.environ`), `backend/services/secret_hardening_service_v2.py`, `backend/services/settings_v2.py`
+- Clean the 9 test files that import it (move to the `MemberAdapter` protocol)
+- Move constants `OPERATOR_EXCHANGE` / `LEGACY_ORDER_EXCHANGE` (value `"coinbase_exchange_v2"`) out of the adapter into a neutral module (`backend/services/live_order_exchanges.py`) so the resolver's legacy branch keeps its name after deletion
+- Legacy-order check (RUNBOOK): write a MongoDB query that returns any order with `exchange == "coinbase_exchange_v2"` (or missing) in a non-terminal state (not `FILLED`, `REJECTED`, `FAILED`, `CANCELED`) into `docs/OPERATIONS_RUNBOOK.md`; Task 12 requires this to return zero before the next step (owner runs it against production)
+- Commit: `refactor: move operator-exchange constants and clean legacy importers (M3 task 12 step 2)`
+
+**Step 3 — Delete the operator key path.** Only after Steps 1 and 2 are merged on this branch:
+- Remove `COINBASE_EXCHANGE_*` from `backend/services/settings_v2.py`, `.env.example`, `docs/CONFIGURATION.md`, `docs/DEPLOY_RAILWAY.md`
+- Startup emits a `WARNING: COINBASE_EXCHANGE_* is set but no longer used; remove from Railway dashboard and revoke the key at Coinbase` if any variable is still in the environment
+- Delete `coinbase_live_execution_adapter_v2.py` and `coinbase_readonly_adapter_v2.py` once nothing imports them; run the import validation test
+- `docs/CONFIGURATION.md` "Upgrading to M3" names both steps: remove the Railway variables AND revoke the old operator key at Coinbase
+- Commit: `feat: remove the operator Coinbase key and its hand-written adapters (M3 task 12 step 3)`
+
+**Step 4 — Deferred-minor triage (one fix pass only).** The full backlog is below with the controller's proposed triage. Owner vetoes individual rows before the fix pass. "Safety-adjacent" = order placement, credentials, halts, secret logging, money math. Default: safety-adjacent fix now; everything else defer to M4.
+
+The controller's proposed triage (owner, please veto or confirm each row before Step 4 opens):
+
+| Id | From | Finding (one line) | Safety-adjacent | Proposed |
+| --- | --- | --- | --- | --- |
+| T1-m1 | Task 1 | `reconcile(book=live)` compares to paper read models; `rebuild_from_ledger(book=live)` defaults to 10,000 phantom cash | Yes (money math) | Fix now |
+| T1-m2 | Task 1 | Live-readonly snapshot still rebuilds paper | No | Defer |
+| T1-m3 | Task 1 | No test for a legacy pre-books entry read by paper rebuild/list/reconcile | No | Defer |
+| T1-m4 | Task 1 | Recorder `_validate` raises untested | No | Defer |
+| T1-m7 | Task 1 | `skip_existing` trusts a duplicate without comparing stored units/price | Yes (money math) | Fix now |
+| T1-m8 | Task 1 | `ExchangeFill.fee_usd` holds fee in `fee_currency`; misleading name for Task 3 adapters | No | Defer |
+| T1-m9 | Task 1 | `live_position` / `symbol_entries` not exercised under `BookCheckingCollection` | No | Defer |
+| T1-m10 | Task 1 | Exchange name comes from a fallback chain; pin to adapter name | Yes (order routing) | Fix now |
+| T1-m11 | Task 1 | `SELL_FILL` `base_units` includes base-currency fee coins (consistent with `base_delta`) | No | Defer (documented) |
+| T2-m1 | Task 2 | Partially filled open order's unfilled remainder drops out of pending notional/exposure; masked by `LIVE_MAX_OPEN_ORDERS=1` | Yes (limits) | Fix now |
+| T2-m2 | Task 2 | R6 scan reads the member's whole fill history every check, unbounded | No (perf) | Defer |
+| T2-m3 | Task 2 | Lock token is acquisition timestamp; use uuid4 | Yes (concurrency) | Fix now |
+| T2-m4 | Task 2 | `datetime.now(UTC)` hard-coded in `_live_limits_check`; inject clock | No | Defer |
+| T2-m5 | Task 2 | `LiveFillRecorderV2._position_from` private static used cross-module | No | Defer |
+| T2-m6 | Task 2 | Raw exception text in audit/alert details | Yes (secrets) | Fix now |
+| T2-m7 | Task 2 | Member cannot clear a lowered limit back to operator cap; null ignored | No | Defer |
+| T2-m8 | Task 2 | Default `exchange_bid` path untested | No | Defer |
+| T3-m5 | Task 3 | New `logger.exception` calls log raw old-adapter HTTP body text | Yes (secrets) | Fix now |
+| T3-m7 | Task 3 | Status-mapping tests thin (canceled/expired/rejected, mismatched clientOrderId, duplicate ids) | No | Defer |
+| T3-m8 | Task 3 | `ExchangeAdapter` protocol omits `adapter_name` | Yes (routing) | Fix now (covered by Task 10a step 4) |
+| T4-m1 | Task 4 | `CcxtAdapterV2` construction error could echo key text; worker must wrap factory errors | Yes (secrets) | Fix now |
+| T5-m1 | Task 5 | Any other exception counts as unavailable (stricter: checker bug ends in suspension); other T5 M1-M9 polish | Partial | Fix the stricter-suspension item; defer the rest |
+| T6-m2 | Task 6 | M2 capacity CRITICAL log repeats every 5 s poll | No | Defer |
+| T6-m4 | Task 6 | Member alert text "Check your exchange key" for `not_paper` / `credential_check_unavailable` | No (copy) | Defer |
+| T6-m6 | Task 6 | Zero price now alerts instead of 0.0 | No (log shape) | Defer (document) |
+| T6-r1 | Task 6 rereview 1 | Outer cancellation swallowed while awaiting the keepalive | Yes (concurrency) | Fix now |
+| T6-r1b | Task 6 rereview 1 | `acquire_and_start` fallback does not release a crashed bot's lease when restarting | Yes (concurrency) | Fix now |
+| T6-r3 | Task 6 rereview 3 | Cancellation during `engine.stop()` leaves that engine removed from `bot_engines` so a retried stop skips it | Yes (concurrency) | Fix now |
+| T7-m3 | Task 7 | `"failed" → rejected` only adapter-tested | No (coverage) | Defer |
+| T7-m5 | Task 7 | Admin lookup query duplicated in three places | No | Defer |
+| T7-m6 | Task 7 | No overall bound on the startup resolver pass | Yes (safety) | Fix now |
+| T7-m7 | Task 7 | `live_trading_service_v2.py` > 215 lines added | No (size) | Defer |
+| T7-m8 | Task 7 | Operator fill `filled_at` falls back to `now()` | Yes (audit) | Fix now |
+| T8-m1 | Task 8 | The 45 s budget bounds the lookup, not bookings under the lock (needs >15 s Mongo stall) | Yes (safety) | Fix now |
+| T8-m2 | Task 8 | Lock hold scales with members on the operator group | Yes (safety) | Fix now |
+| T8-m3 | Task 8 | An unbooked filled unknown sell causes a false gap halt (stricter) | Yes (safety, stricter) | Defer (document) |
+| T8-m4 | Task 8 | Operator-credential-less deployments alert hourly forever | No | Defer (document, the operator key is gone after Task 12 anyway) |
+| T8-m5 | Task 8 | Requirement reason promises "reconcile before release" which is not enforced | Yes (safety) | Fix now |
+| T8-m6 | Task 8 | Book re-read limited to locked members (a member first booking mid-check waits one run) | No | Defer |
+| T8-m7 | Task 8 | Fixture fidelity | No | Defer |
+| T8-m8 | Task 8 | `live_trading_service_v2.py` ~879 lines | No (size) | Defer |
+| T9-m1 | Task 9 | No paper limit caps repeat buys or trades per day — **owner-approved defer to M4** | n/a | Defer to M4 (first carry-over) |
+| T9-m2 | Task 9 | A cycle timing out between fill and booking leaves paper exposure understated | Yes (safety, paper) | Defer to M4 (grouped with T9-m1) |
+| T9-m3 | Task 9 | Un-reconciled live case (runaway capped at 1 order) is untested | No (coverage) | Defer |
+| T9-m4 | Task 9 | Halt check runs before the lock (one paper order can slip in a short gap) | Yes (paper safety) | Fix now |
+| T9-m5 | Task 9 | Test structure: cross-file import, wall-clock waits, no halt created mid-run | No | Defer |
+| BC-m2 | Batch C gate | Embedded `BotManager` (`RUNTIME_ROLE=all` or debug) runs neither the resolver nor the reconciler | Yes (deploy safety) | Fix now (deploy doc + startup refusal in that mode) |
+
+After the owner's confirmation, Step 4 is **one** fix pass covering only the rows marked "Fix now". Each row ships as its own commit titled `fix: <row id> <short desc> (M3 task 12 step 4)` with a red-first test for each.
+
+**Step 5 — Secret hygiene, final review, PR ready.**
+- Secret hygiene: owner runs `git log -p -S'COINBASE_EXCHANGE_API' --all` on a *full* clone (this clone is shallow) or `gitleaks detect`; rotate the old operator key at Coinbase regardless of result. Run a secret scan on the final `main..feat/m3-exchanges` diff
+- Final whole-branch review: `main..feat/m3-exchanges` (including the Step 4 fix delta). One fix pass allowed if the review finds anything
+- Confirm CI is fully green on PR #7 (Task D0 resolved, 972+ tests passing)
+- Mark PR #7 ready. **Do not merge.** Owner merges
+
+- [ ] **Step 1:** Kill-switch migration into the shared member live-submit path; test; commit
+- [ ] **Step 2:** Importer cleanup and constant relocation; legacy-order RUNBOOK query; commit
+- [ ] **Step 3:** Delete operator key path and adapters; startup deprecation warning; `CONFIGURATION.md` upgrade note names both actions; commit
+- [ ] **Step 4:** Owner confirms the triage table above; one fix pass covering the "Fix now" rows with red-first tests; commit per row
+- [ ] **Step 5:** Secret hygiene; final whole-branch review on `main..feat/m3-exchanges`; confirm all CI green; mark PR #7 ready; stop. Do not merge
+
+## After M3 (M4 carry-overs)
+
+- **T9-m1** (paper daily-notional / orders-per-day cap for the always-flip pattern). Owner-approved defer to M4 on 2026-12-20. **First M4 carry-over.**
+- **T9-m2** (paper exposure undercount on a cycle timing out between fill and booking). Grouped with T9-m1 because the fix lives in the same paper risk layer M4 adds.
