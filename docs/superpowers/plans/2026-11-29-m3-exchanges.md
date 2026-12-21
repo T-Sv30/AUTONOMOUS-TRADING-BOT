@@ -340,27 +340,32 @@ CI on `b9ee25d` is red. Only the "Backend lint, security, and dependency audit" 
 
 **Decision (owner, 2026-12-21): Option A, with guards.** B and C are impractical because ccxt hard-pins orjson. The waiver must not rot: CI fails after the review date and CI fails if anyone imports orjson directly (which keeps the "no direct use" premise true).
 
-`pip-audit`'s `--ignore-vuln` takes **one ID per flag** and may be repeated (confirmed via `python -m pip_audit --help`). The CI step is exactly:
+`pip-audit`'s `--ignore-vuln` takes **one ID per flag** and may be repeated (confirmed via `python -m pip_audit --help`). The step that shipped in `.github/workflows/ci.yml` is the source of truth; the plan quotes it verbatim so the two cannot drift. If this block and the YAML disagree, the YAML wins — update the plan here:
 
 ```yaml
-- name: Dependency audit
-  run: |
-    python -m pip_audit -r requirements.txt \
-      --ignore-vuln PYSEC-2026-4403 \
-      --ignore-vuln PYSEC-2026-4404 \
-      --ignore-vuln PYSEC-2026-4405 \
-      --ignore-vuln PYSEC-2026-4406
-- name: orjson waiver guards
-  run: |
-    python - <<'EOF'
-    import datetime, sys
-    if datetime.date.today() > datetime.date(2027, 1, 31):
-        sys.exit("orjson waiver expired: re-review docs/security/VULN_WAIVERS.md")
-    EOF
-    if grep -rn --include='*.py' -E '^\s*(import|from)\s+orjson' . ; then echo "direct orjson import breaks the waiver premise"; exit 1; fi
+      - name: Dependency audit
+        run: |
+          python -m pip_audit -r requirements.txt \
+            --ignore-vuln PYSEC-2026-4403 \
+            --ignore-vuln PYSEC-2026-4404 \
+            --ignore-vuln PYSEC-2026-4405 \
+            --ignore-vuln PYSEC-2026-4406
+      - name: orjson waiver guards
+        run: |
+          set -euo pipefail
+          review_by=$(grep '^review-by:' ../docs/security/VULN_WAIVERS.md | awk '{print $2}')
+          today=$(date -u +%Y-%m-%d)
+          if [[ "$today" > "$review_by" ]]; then
+            echo "orjson waiver expired on $review_by (today=$today); revisit docs/security/VULN_WAIVERS.md" >&2
+            exit 1
+          fi
+          if grep -R --include='*.py' -nE '^[[:space:]]*(import[[:space:]]+orjson|from[[:space:]]+orjson)' . ; then
+            echo "orjson is directly imported in backend/; the transitive-only waiver no longer applies" >&2
+            exit 1
+          fi
 ```
 
-Both steps keep `working-directory: backend`. `docs/security/VULN_WAIVERS.md` carries the four CVE ids, waived-by (owner), date (2026-12-21), exposure analysis (no direct use; ccxt uses orjson only to parse exchange HTTP responses over TLS; a crafted payload requires a compromised exchange endpoint or an attacker inside the exchange's TLS), review date 2027-01-31, and revisit triggers (ccxt pin bumped, upstream orjson patch released, a new CVE on orjson). Do **not** downgrade orjson.
+Both steps inherit the job's `working-directory: backend`, so the `review-by` grep reads `../docs/security/VULN_WAIVERS.md` and the direct-import grep walks `backend/`. `docs/security/VULN_WAIVERS.md` carries the four CVE ids, waived-by (owner), date (2026-12-21), the "why Option B/C are unavailable" section, exposure analysis (memory-safety and key-substitution classes split by parse vs serialize path, with reachability bounded by trusted counterparties on the parse side and controlled inputs on the serialize side), review date 2027-01-31, and revisit triggers (ccxt pin bumped, upstream orjson patch released, a new CVE on orjson, any direct import appearing under `backend/`). Do **not** downgrade orjson (older 3.x releases are affected by the same advisories).
 
 - [x] **Step 1 (2026-12-21):** CI step replaced and waiver guards added; `docs/security/VULN_WAIVERS.md` written.
 - [ ] **Step 2:** Push on `feat/m3-exchanges`, confirm CI green on PR #7, commit `chore: waive orjson transitive CVEs with review date (M3 D0)`.
@@ -371,14 +376,14 @@ Both steps keep `working-directory: backend`. `docs/security/VULN_WAIVERS.md` ca
 
 **Files:**
 - Create: `backend/services/live_request_queue_v2.py` (model + CAS helpers), `backend/services/live_request_worker_v2.py` (claim/execute loop), `backend/services/adapter_errors.py` (if the hierarchy is not already consolidated for M3)
-- Modify: `backend/services/scope_enforcement_middleware_v2.py` (remove the M2 admin-only rule for members who have an active credential, add the queue read route), `backend/services/live_trading_service_v2.py` (handle the new adapter error hierarchy), `backend/services/live_readonly_service_v2.py` (take an adapter from `CredentialLoaderV2.adapter_for(caller)`), `backend/api_routes_v3.py` (POST → 202 + request id; new poll route), `backend/services/unknown_order_resolver_v2.py` (APPROVED-orphan sweep), `backend/services/ccxt_adapter_v2.py` (post-send timeout mapping), `backend/worker.py` (run the queue loop and the orphan sweep)
+- Modify: `backend/services/scope_enforcement_middleware_v2.py` (remove the M2 admin-only rule for members who have an active credential, add the queue read route), `backend/services/live_trading_service_v2.py` (handle the new adapter error hierarchy), `backend/services/live_order_state_service_v2.py` (grow `create_order(..., order_id: str)` so the queue's pre-allocated id becomes the order row id; duplicate ids error), `backend/services/live_readonly_service_v2.py` (take an adapter from `CredentialLoaderV2.adapter_for(caller)`), `backend/api_routes_v3.py` (POST → 202 + request id; new poll route), `backend/services/unknown_order_resolver_v2.py` (APPROVED-orphan sweep), `backend/services/ccxt_adapter_v2.py` (post-send timeout mapping), `backend/worker.py` (run the queue loop and the orphan sweep)
 - Test: rewrite `test_operator_key_routes_admin_only.py` into `test_live_routes_per_member.py`; new `test_live_request_queue.py`, `test_live_request_worker.py`, `test_approved_orphan_resolver.py`, `test_ccxt_create_market_order_bound.py`
 
 **Interfaces (`live_requests` document):**
 - `id` (uuid4, string), `user_id`, `kind` (`"place_market_buy"` | `"place_market_sell"` | `"preview"`), `params` (never carries secrets; the member's adapter is looked up at claim time via `CredentialLoaderV2`, not referenced by key id in `params`)
 - `idempotency_key` (string), `client_order_id` (uuid4, generated and persisted at enqueue so a duplicate enqueue reuses the same order id)
 - `state` ∈ `queued | claimed | done | failed`; `reason_code` on `failed`
-- `live_order_id` filled when the worker transitions the order to `APPROVED`; the queue state is a *link* to the order, not a copy of it
+- `live_order_id` **pre-allocated at claim time** (uuid4) by the claim CAS itself, and later passed into `LiveOrderStateServiceV2.create_order(... order_id=live_order_id)` so the queue row and the order row always share the same id. "`live_order_id` is null" therefore means **no order row was ever created**, exactly (owner 2026-12-21 blocker-fix: writing `live_order_id` only at `APPROVED` left a crash window between order-row creation and queue-row update in which `live_order_id` stayed null and a requeue would double-send)
 - `claim: {token: uuid4, worker_id, lease_until}` written atomically by the claim CAS; `lease_until` uses DB server time (`$$NOW`)
 - `created_at`, `updated_at`
 
@@ -388,11 +393,12 @@ Both steps keep `working-directory: backend`. `docs/security/VULN_WAIVERS.md` ca
 - `(user_id, id)` for the poll route
 
 **Claim and transition protocol:**
-- Atomic claim: `find_one_and_update({_id: id, state: "queued"}, {$set: {state: "claimed", claim: {...}, updated_at: $$NOW}})` with a fresh `claim.token`
+- Atomic claim: `find_one_and_update({_id: id, state: "queued"}, {$set: {state: "claimed", claim: {...}, live_order_id: <new uuid4>, updated_at: $$NOW}})` with a fresh `claim.token` AND a fresh `live_order_id`. The CAS writes `live_order_id` before the worker does any network I/O
+- The worker passes the claim's `live_order_id` into `LiveOrderStateServiceV2.create_order(user_id, ..., order_id=live_order_id)`; that method creates the order row with that exact id (or errors if the id already exists). Signature change folded into Task 10a Files: `create_order` grows an `order_id: str` parameter
 - Every transition thereafter is a CAS on `(_id, state, claim.token)`. A stale worker whose CAS fails must return immediately; it must not open an adapter, make any network call or write any order transition
-- Lease expiry (`lease_until < $$NOW` while `state == "claimed"` and the worker is gone) handling splits on whether the lost worker reached the network send:
-  - If the queue row's `live_order_id` is **null**, the worker had not yet created the order row. Requeue: `state = queued`, clear the claim. A second worker picks it up and begins from check 1. **No order was ever sent.**
-  - If the queue row's `live_order_id` is **not null**, the worker had already created the order row and may have sent. **Never requeue.** The request ends `state = failed`, `reason_code = "worker_lost"`, and is never re-run. The APPROVED-orphan sweep and the unknown-order resolver own that order from here. Asserted by `test_lease_expiry_with_order_row_never_requeues` and `test_requeued_request_creates_at_most_one_order`
+- Lease expiry (`lease_until < $$NOW` while `state == "claimed"` and the worker is gone) handling reads the pre-allocated id directly from the queue row by probing the order collection for that id:
+  - If no order row exists for `live_order_id`, the claim CAS ran but the worker never reached `create_order`. Safe to requeue: `state = queued`, clear the claim, **generate a new `live_order_id` on the next claim** (the old id stays abandoned — it has no order row). A second worker picks it up and begins from check 1. **No order was ever sent.**
+  - If an order row exists for `live_order_id`, the worker had already reached `create_order` and may have sent to the exchange. **Never requeue.** The request ends `state = failed`, `reason_code = "worker_lost"`, and is never re-run. The APPROVED-orphan sweep and the unknown-order resolver own that order from here. Asserted by `test_lease_expiry_with_order_row_never_requeues` and `test_requeued_request_creates_at_most_one_order`
 - At most one in-flight request per member: the claim scan selects `(user_id, state: "queued")` with a per-member cursor; if that member has any `claimed` request, skip
 
 **Worker check order after claim (before any I/O):**
@@ -433,7 +439,7 @@ Both steps keep `working-directory: backend`. `docs/security/VULN_WAIVERS.md` ca
 
 **Carries folded in (named for the reviewer):** Batch B gate carry (AdapterAuthErrorAfterSend live wiring + held-path NoActiveCredential), Batch C gate m1 (adapter_name begin check), Batch C gate m3 (ccxt create_market_order bounded), Task 3 M4 (held-path data).
 
-**Test fidelity note (owner, 2026-12-21).** The FakeDB used in unit tests supports only `$set`, `$inc`, `$setOnInsert`, `$unset` and `$addToSet`. It has **no** `$$NOW` pipeline updates and **no** real atomicity, so claim/CAS semantics can appear safe on a fake that happens to serialize everything. The CI `backend-tests` job already starts a `mongo:7` service; add real-Mongo tests there for every atomicity claim, skipped locally when no `MONGO_URL` is set. The claim/lease logic must work identically on real Mongo and the fake without changing production semantics.
+**Test fidelity note (owner, 2026-12-21).** The FakeDB used in unit tests supports only `$set`, `$inc`, `$setOnInsert`, `$unset` and `$addToSet`. It has **no** `$$NOW` pipeline updates and **no** real atomicity, so claim/CAS semantics can appear safe on a fake that happens to serialize everything. The CI `backend-tests` job already starts a `mongo:7` service; add real-Mongo tests there for every atomicity claim. **Skip condition (strict):** a real-Mongo test skips **only** when `MONGO_URL` is unset AND `CI` is unset. In CI (`CI=true`, which GitHub Actions sets on every job), a missing or unreachable `MONGO_URL` must **fail** the test, not skip it — this prevents a silent Mongo outage or a renamed env var from hiding the queue's safety tests forever. Asserted by `test_mongo_tests_do_not_skip_in_ci` (a meta-test: temporarily unset `MONGO_URL` with `CI=true` and confirm the shared `mongo_fixture` raises rather than skipping). The claim/lease logic must work identically on real Mongo and the fake without changing production semantics.
 
 - [ ] **Step 1: Write the tests (red first).** Unit-level (FakeDB):
   - `test_member_live_preview_uses_their_own_adapter`
@@ -451,15 +457,17 @@ Both steps keep `working-directory: backend`. `docs/security/VULN_WAIVERS.md` ca
   - `test_live_order_refused_when_adapter_has_no_name`
   - `test_member_live_order_refused_when_kill_switch_on` (env kill switch, check 2)
   - `test_halt_rechecked_at_claim` (global and member halt, check 3-4; replaces the ambiguous `test_kill_switch_and_halt_rechecked_at_claim`)
-  - `test_lease_expiry_with_order_row_never_requeues` (lease expires after the worker wrote `live_order_id`; request ends `failed`/`worker_lost`, zero requeues)
-  - `test_requeued_request_creates_at_most_one_order` (lease expires BEFORE the worker wrote `live_order_id`; a second worker produces exactly one order row)
+  - `test_lease_expiry_with_order_row_never_requeues` (lease expires while an order row exists for the queue's `live_order_id`; request ends `failed`/`worker_lost`, zero requeues, orphan sweep owns the order)
+  - `test_requeued_request_creates_at_most_one_order` (lease expires with no order row for `live_order_id`; the requeue runs the claim CAS again, mints a fresh `live_order_id`, and a second worker produces exactly one order row)
+  - `test_crash_between_order_row_and_approved_never_requeues` (fault-injection: worker crashes after `create_order` returns but before any `APPROVED` transition; order row exists for the pre-allocated `live_order_id`; lease expiry sees the row, ends the request `failed`/`worker_lost`, and the APPROVED-orphan sweep + resolver finish the order. Zero requeue, zero double send)
   - `test_approved_orphan_becomes_unknown_and_blocks_then_resolves` (crash injected between `create_order` return and `_record_unknown_outcome`)
   - `test_orphan_sweep_racing_a_live_worker_does_not_double_send` (the sweep flips `APPROVED → SUBMIT_UNKNOWN` while a slow live worker is still sending; the worker's later transition fails closed, the resolver's lookup resolves the order, `create_order` was called exactly once)
-  - **Fault-injection tests** stating the expected end state for a crash at each of: enqueue → claim (expected: `state=queued`, no order row); claim → submit **before** `live_order_id` is written (expected: lease expires, request requeues, next worker sends exactly once); claim → submit **after** `live_order_id` is written (expected: request ends `failed`/`worker_lost`, APPROVED-orphan sweep flips the order to `SUBMIT_UNKNOWN` after 120 s, resolver completes); send → booking (expected: same as above)
-- [ ] **Step 2: Real-Mongo tests on the CI `mongo:7` service** (skipped locally when `MONGO_URL` is unset):
+  - **Fault-injection tests** stating the expected end state for a crash at each of: enqueue → claim (expected: `state=queued`, no order row); claim CAS → `create_order` (expected: queue row has `live_order_id` but no order row exists for it; lease expires, request requeues, claim mints a new `live_order_id`, next worker sends exactly once); `create_order` → APPROVED (expected: order row exists for `live_order_id`; lease expiry sees the row, request ends `failed`/`worker_lost`, APPROVED-orphan sweep flips the order to `SUBMIT_UNKNOWN` after 120 s, resolver completes); send → booking (expected: same as above)
+- [ ] **Step 2: Real-Mongo tests on the CI `mongo:7` service** (skip only when `MONGO_URL` AND `CI` are both unset; in CI a missing or unreachable Mongo **fails** the test):
   - `test_two_concurrent_claims_exactly_one_winner_mongo` (two workers call the claim CAS on the same queued row; exactly one wins, the loser's CAS fails cleanly without touching the network)
   - `test_stale_claim_token_cas_fails_mongo` (a worker whose `claim.token` was rotated by a lease-expiry sweep cannot transition the row)
   - `test_two_workers_one_request_single_send_mongo` (end-to-end: two workers race on one queued request; exactly one `create_order` call is observed)
+  - `test_mongo_tests_do_not_skip_in_ci` (meta-test that temporarily unsets `MONGO_URL` with `CI=true` and confirms the shared `mongo_fixture` raises instead of calling `pytest.skip`)
 - [ ] **Step 3:** Push the red tests alone, link the failing CI run id.
 - [ ] **Step 4:** Implement. Push, confirm green, and commit `feat: live routes act on the caller's own key through a queued worker (M3 task 10a)` with the `Failing first:` line.
 - [ ] **Step 5: Review gate for Task 10a.** Stop. Owner approves before Task 10b.
