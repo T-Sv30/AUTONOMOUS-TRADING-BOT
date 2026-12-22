@@ -17,6 +17,7 @@ import pytest
 # The post-send timeout block lives in CcxtAdapterV2; AdapterUnknownOutcome is
 # the mapped exception. Both modules may not exist yet.
 from services.adapter_errors import AdapterUnknownOutcome
+
 from services.ccxt_adapter_v2 import CcxtAdapterV2
 
 
@@ -57,9 +58,11 @@ async def test_timeout_cap_at_thirty_seconds(monkeypatch):
     """
     monkeypatch.setenv("LIVE_ORDER_TIMEOUT_SECONDS", "60")
 
+    from pydantic import ValidationError
+
     from services.settings_v2 import SettingsV2
 
-    with pytest.raises(Exception):
+    with pytest.raises(ValidationError):
         SettingsV2()  # startup must refuse > 30
 
 

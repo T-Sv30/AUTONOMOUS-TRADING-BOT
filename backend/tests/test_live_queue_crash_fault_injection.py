@@ -13,12 +13,12 @@ import uuid
 
 import pytest
 from fakes import FakeDB
+from services.live_request_queue_v2 import LiveRequestQueueV2
 
 from services.live_order_state_service_v2 import (
     LiveOrderIdAlreadyExists,
     LiveOrderStateServiceV2,
 )
-from services.live_request_queue_v2 import LiveRequestQueueV2
 from services.unknown_order_resolver_v2 import UnknownOrderResolverV2
 
 

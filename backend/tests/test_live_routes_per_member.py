@@ -24,12 +24,12 @@ import httpx
 import pytest
 from auth_helpers import signup_admin, signup_member
 
+# This module does not exist yet; the ImportError is the expected missing-implementation signal.
+from services.live_request_queue_v2 import LiveRequestQueueV2  # noqa: F401
+
 from app_factory import create_app
 from app_state import db
 from services.authorization_v2 import Scope
-
-# This module does not exist yet; the ImportError is the expected missing-implementation signal.
-from services.live_request_queue_v2 import LiveRequestQueueV2  # noqa: F401
 
 PASSWORD = "PerMemberLiveTest123!"
 ORDER_BODY = {"symbol": "BTC-USD", "notional_usd": 5.0}

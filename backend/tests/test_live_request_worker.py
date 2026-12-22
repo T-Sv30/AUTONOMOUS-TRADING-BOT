@@ -5,24 +5,19 @@ Covers the worker's check order (gate → kill switch → global halt → member
 contract. The FakeDB fidelity caveats apply: see `test_live_request_queue.py`.
 """
 
-from __future__ import annotations
-
 import uuid
 
 import pytest
 from fakes import FakeDB
-
 from services.adapter_errors import (
-    AdapterAuthError,
     AdapterAuthErrorAfterSend,
-    AdapterError,
-    AdapterUnavailable,
     AdapterUnknownOutcome,
     NoActiveCredential,
 )
-from services.live_order_state_service_v2 import LiveOrderStateServiceV2
 from services.live_request_queue_v2 import LiveRequestQueueV2
 from services.live_request_worker_v2 import LiveRequestWorkerV2
+
+from services.live_order_state_service_v2 import LiveOrderStateServiceV2
 
 
 class _Adapter:
@@ -58,7 +53,9 @@ async def test_queued_order_is_placed_by_the_worker_with_limits_applied():
     """
     db = FakeDB()
     queue = LiveRequestQueueV2(db)
-    state = LiveOrderStateServiceV2(db)
+    # LiveOrderStateServiceV2 is instantiated to assert its imports resolve;
+    # the worker drives the order row internally via the credential loader path.
+    LiveOrderStateServiceV2(db)
     adapter = _Adapter()
     enq = await queue.enqueue(
         user_id="u", kind="place_market_buy",

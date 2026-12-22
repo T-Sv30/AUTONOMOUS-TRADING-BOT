@@ -9,21 +9,18 @@ Test fidelity note: FakeDB has no `$$NOW` and no real atomicity. Claim/lease
 semantics are also asserted on real Mongo in `test_live_request_queue_mongo.py`.
 """
 
-from __future__ import annotations
-
 import asyncio
 import uuid
 
 import pytest
 from fakes import FakeDB
+from services.live_request_queue_v2 import LiveRequestQueueV2
 
 # Missing-implementation ImportError is the expected red signal.
 from services.live_order_state_service_v2 import (
     LiveOrderIdAlreadyExists,
     LiveOrderStateServiceV2,
 )
-from services.live_request_queue_v2 import LiveRequestQueueV2
-from services.live_request_worker_v2 import LiveRequestWorkerV2
 
 
 def make_params(**overrides):

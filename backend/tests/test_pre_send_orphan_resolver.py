@@ -26,7 +26,6 @@ from services.live_order_state_service_v2 import (
 )
 from services.unknown_order_resolver_v2 import UnknownOrderResolverV2
 
-
 PRE_SEND_STATES = ["requested", "gate_checked", "risk_checked"]
 
 

@@ -5,7 +5,6 @@ loop that first uses it, so every async test must share one session-scoped
 loop; otherwise later tests fail with "Event loop is closed".
 """
 
-import asyncio
 import atexit
 import os
 import uuid
@@ -52,8 +51,7 @@ def _drop_db_best_effort(mongo_url: str, db_name: str) -> None:
 
         with MongoClient(mongo_url, serverSelectionTimeoutMS=2000) as client:
             client.drop_database(db_name)
-    except Exception:
-        # Best-effort cleanup only; do not break process teardown.
+    except Exception:  # noqa: S110  — best-effort cleanup only; must not break process teardown.
         pass
 
 
@@ -102,5 +100,5 @@ async def mongo_fixture():
             client.close()
             try:
                 atexit.unregister(atexit_handler)
-            except Exception:
+            except Exception:  # noqa: S110  — atexit handler may have already run; benign.
                 pass

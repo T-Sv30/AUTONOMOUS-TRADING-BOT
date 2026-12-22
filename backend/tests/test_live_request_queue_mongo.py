@@ -8,17 +8,12 @@ with the app's indexes already created. The CI `backend-tests` job starts a
 `mongo:7` service, so these tests run on every CI build.
 """
 
-from __future__ import annotations
-
 import asyncio
-import os
 import uuid
 
 import pytest
-from pymongo.errors import DuplicateKeyError
 
 from tests.conftest import MongoUnavailableError, require_mongo
-
 
 # ---- Fixture / meta-tests (owner 2026-12-21, "mongo fixture spec") ----
 
@@ -207,11 +202,12 @@ async def test_sweep_loses_race_takes_worker_lost_path_mongo(mongo_fixture):
     sweep's tombstone fails on duplicate-id and the sweep marks the request
     `failed/worker_lost` instead of requeuing.
     """
+    from services.live_request_queue_v2 import LiveRequestQueueV2
+
     from services.live_order_state_service_v2 import (
         LiveOrderIdAlreadyExists,
         LiveOrderStateServiceV2,
     )
-    from services.live_request_queue_v2 import LiveRequestQueueV2
 
     db = mongo_fixture["db"]
     service = LiveOrderStateServiceV2(db)
