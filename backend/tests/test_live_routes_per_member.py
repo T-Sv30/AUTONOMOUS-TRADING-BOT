@@ -24,12 +24,14 @@ import httpx
 import pytest
 from auth_helpers import signup_admin, signup_member
 
-# This module does not exist yet; the ImportError is the expected missing-implementation signal.
-from services.live_request_queue_v2 import LiveRequestQueueV2  # noqa: F401
-
 from app_factory import create_app
 from app_state import db
 from services.authorization_v2 import Scope
+
+# `services.live_request_queue_v2` does not exist yet; its ImportError is the
+# expected missing-implementation red signal. It's imported inside the one test
+# that directly exercises queue behavior so the signal lives inside a test, not
+# at module-load (which would halt collection).
 
 PASSWORD = "PerMemberLiveTest123!"
 ORDER_BODY = {"symbol": "BTC-USD", "notional_usd": 5.0}
@@ -101,6 +103,10 @@ async def test_member_live_order_refused_when_kill_switch_on(monkeypatch):
     calls. This covers members from day one of 10a, independent of the deleted
     operator-adapter local read.
     """
+    # Importing the queue here so a missing implementation surfaces as an
+    # ImportError inside this test (not as a module-load collection error).
+    from services.live_request_queue_v2 import LiveRequestQueueV2  # noqa: F401
+
     monkeypatch.setenv("COINBASE_LIVE_ORDER_KILL_SWITCH", "true")
 
     email = f"ks-{uuid.uuid4().hex}@example.com"

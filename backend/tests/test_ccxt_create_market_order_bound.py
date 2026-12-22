@@ -14,11 +14,10 @@ import time
 
 import pytest
 
-# The post-send timeout block lives in CcxtAdapterV2; AdapterUnknownOutcome is
-# the mapped exception. Both modules may not exist yet.
-from services.adapter_errors import AdapterUnknownOutcome
-
-from services.ccxt_adapter_v2 import CcxtAdapterV2
+# Service imports are pushed inside each test function body so a missing
+# implementation (AdapterUnknownOutcome, CcxtAdapterV2 — may not exist yet)
+# surfaces as an ImportError raised **from the test**, not as a module-load
+# collection error that halts the whole suite.
 
 
 @pytest.mark.asyncio
@@ -29,6 +28,10 @@ async def test_create_market_order_bounded_under_the_lock(monkeypatch):
     AdapterUnknownOutcome; the live trading service then transitions
     APPROVED → SUBMIT_UNKNOWN and creates an unknown-outcome halt.
     """
+    from services.adapter_errors import AdapterUnknownOutcome
+
+    from services.ccxt_adapter_v2 import CcxtAdapterV2
+
     monkeypatch.setenv("LIVE_ORDER_TIMEOUT_SECONDS", "2")
 
     class SlowExchange:
@@ -73,6 +76,10 @@ async def test_no_outer_wait_for_bypass():
     adapter's own test confirms CancelledError is NOT raised when the inner
     timeout fires — instead the mapped exception propagates.
     """
+    from services.adapter_errors import AdapterUnknownOutcome
+
+    from services.ccxt_adapter_v2 import CcxtAdapterV2
+
     class SlowExchange:
         async def load_markets(self):
             return {"BTC/USD": {}}

@@ -14,13 +14,10 @@ import uuid
 
 import pytest
 from fakes import FakeDB
-from services.live_request_queue_v2 import LiveRequestQueueV2
 
-# Missing-implementation ImportError is the expected red signal.
-from services.live_order_state_service_v2 import (
-    LiveOrderIdAlreadyExists,
-    LiveOrderStateServiceV2,
-)
+# Service imports are pushed inside each test function body so a missing
+# implementation surfaces as an ImportError raised **from the test**, not as a
+# module-load collection error that halts the whole suite.
 
 
 def make_params(**overrides):
@@ -35,6 +32,8 @@ async def test_duplicate_idempotency_key_same_and_different_params():
     original id. Same key + different params returns a 409-shaped service
     error.
     """
+    from services.live_request_queue_v2 import LiveRequestQueueV2
+
     db = FakeDB()
     queue = LiveRequestQueueV2(db)
     user_id = "user-idem"
@@ -55,6 +54,8 @@ async def test_stale_worker_cannot_submit_after_lease_loss():
     """A worker whose CAS fails because the claim.token was rotated must return
     immediately without any adapter call or further write.
     """
+    from services.live_request_queue_v2 import LiveRequestQueueV2
+
     db = FakeDB()
     queue = LiveRequestQueueV2(db)
     enqueued = await queue.enqueue(user_id="u", kind="place_market_buy", params=make_params(), idempotency_key=uuid.uuid4().hex)
@@ -75,6 +76,8 @@ async def test_two_workers_one_request_single_send():
     """Two workers race on one queued request; exactly one claim wins, the
     other observes an empty claim scan.
     """
+    from services.live_request_queue_v2 import LiveRequestQueueV2
+
     db = FakeDB()
     queue = LiveRequestQueueV2(db)
     await queue.enqueue(user_id="u", kind="place_market_buy", params=make_params(), idempotency_key=uuid.uuid4().hex)
@@ -89,6 +92,13 @@ async def test_lease_expiry_with_order_row_never_requeues():
     """Lease expires while an order row exists for the queue's live_order_id:
     request ends failed/worker_lost, zero requeues, orphan sweep owns the order.
     """
+    from services.live_request_queue_v2 import LiveRequestQueueV2
+
+    from services.live_order_state_service_v2 import (
+        LiveOrderIdAlreadyExists,
+        LiveOrderStateServiceV2,
+    )
+
     db = FakeDB()
     queue = LiveRequestQueueV2(db)
     state = LiveOrderStateServiceV2(db)
@@ -116,6 +126,10 @@ async def test_requeued_request_creates_at_most_one_order():
     claim CAS again, mints a fresh live_order_id, and a second worker produces
     exactly one order row.
     """
+    from services.live_request_queue_v2 import LiveRequestQueueV2
+
+    from services.live_order_state_service_v2 import LiveOrderStateServiceV2
+
     db = FakeDB()
     queue = LiveRequestQueueV2(db)
     state = LiveOrderStateServiceV2(db)
@@ -141,6 +155,8 @@ async def test_worker_renews_lease_while_running():
     """Frozen slow-check phase: worker's renewal CAS pushes lease_until forward
     so the sweep does not steal the claim.
     """
+    from services.live_request_queue_v2 import LiveRequestQueueV2
+
     db = FakeDB()
     queue = LiveRequestQueueV2(db)
     await queue.enqueue(user_id="u", kind="place_market_buy", params=make_params(), idempotency_key=uuid.uuid4().hex)
@@ -157,6 +173,11 @@ async def test_create_order_with_existing_order_id_raises_before_any_io():
     """create_order(order_id=<existing>) raises LiveOrderIdAlreadyExists; no
     adapter instantiated, no second live_order_transitions row written.
     """
+    from services.live_order_state_service_v2 import (
+        LiveOrderIdAlreadyExists,
+        LiveOrderStateServiceV2,
+    )
+
     db = FakeDB()
     state = LiveOrderStateServiceV2(db)
     oid = f"live_order_{uuid.uuid4().hex[:18]}"
@@ -175,6 +196,8 @@ async def test_sweep_does_not_touch_healthy_claim():
     """Queue row with lease_until > NOW: the sweep's claim-latch CAS returns
     null; no tombstone insert is attempted; the order collection is untouched.
     """
+    from services.live_request_queue_v2 import LiveRequestQueueV2
+
     db = FakeDB()
     queue = LiveRequestQueueV2(db)
     await queue.enqueue(user_id="u", kind="place_market_buy", params=make_params(), idempotency_key=uuid.uuid4().hex)

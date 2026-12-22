@@ -13,18 +13,17 @@ import uuid
 
 import pytest
 from fakes import FakeDB
-from services.live_request_queue_v2 import LiveRequestQueueV2
 
-from services.live_order_state_service_v2 import (
-    LiveOrderIdAlreadyExists,
-    LiveOrderStateServiceV2,
-)
-from services.unknown_order_resolver_v2 import UnknownOrderResolverV2
+# Service imports are pushed inside each test function body so a missing
+# implementation surfaces as an ImportError raised **from the test**, not as a
+# module-load collection error that halts the whole suite.
 
 
 @pytest.mark.asyncio
 async def test_crash_between_enqueue_and_claim():
     """Expected: state=queued, no order row."""
+    from services.live_request_queue_v2 import LiveRequestQueueV2
+
     db = FakeDB()
     queue = LiveRequestQueueV2(db)
     enq = await queue.enqueue(
@@ -47,6 +46,13 @@ async def test_crash_between_claim_cas_and_create_order(monkeypatch):
     worker later tries create_order(order_id=old_id) it aborts on
     duplicate-id before any adapter call.
     """
+    from services.live_request_queue_v2 import LiveRequestQueueV2
+
+    from services.live_order_state_service_v2 import (
+        LiveOrderIdAlreadyExists,
+        LiveOrderStateServiceV2,
+    )
+
     db = FakeDB()
     queue = LiveRequestQueueV2(db)
     state = LiveOrderStateServiceV2(db)
@@ -81,6 +87,14 @@ async def test_crash_between_create_order_and_approved(monkeypatch):
     order to FAILED/abandoned_before_send after APPROVED_ORPHAN_SECONDS;
     no send ever happened.
     """
+    from services.live_request_queue_v2 import LiveRequestQueueV2
+
+    from services.live_order_state_service_v2 import (
+        LiveOrderIdAlreadyExists,
+        LiveOrderStateServiceV2,
+    )
+    from services.unknown_order_resolver_v2 import UnknownOrderResolverV2
+
     monkeypatch.setenv("APPROVED_ORPHAN_SECONDS", "120")
 
     db = FakeDB()
@@ -118,6 +132,11 @@ async def test_crash_between_approved_and_send(monkeypatch):
     sweep flips to SUBMIT_UNKNOWN after APPROVED_ORPHAN_SECONDS; resolver
     completes via client-order-id lookup.
     """
+    from services.live_request_queue_v2 import LiveRequestQueueV2
+
+    from services.live_order_state_service_v2 import LiveOrderStateServiceV2
+    from services.unknown_order_resolver_v2 import UnknownOrderResolverV2
+
     monkeypatch.setenv("APPROVED_ORPHAN_SECONDS", "120")
 
     db = FakeDB()
@@ -151,6 +170,11 @@ async def test_crash_between_send_and_booking(monkeypatch):
     the adapter returned); the APPROVED-orphan sweep flips it to
     SUBMIT_UNKNOWN and the resolver owns it from there.
     """
+    from services.live_request_queue_v2 import LiveRequestQueueV2
+
+    from services.live_order_state_service_v2 import LiveOrderStateServiceV2
+    from services.unknown_order_resolver_v2 import UnknownOrderResolverV2
+
     monkeypatch.setenv("APPROVED_ORPHAN_SECONDS", "120")
 
     db = FakeDB()

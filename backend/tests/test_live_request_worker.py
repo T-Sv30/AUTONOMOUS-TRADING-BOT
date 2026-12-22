@@ -9,15 +9,10 @@ import uuid
 
 import pytest
 from fakes import FakeDB
-from services.adapter_errors import (
-    AdapterAuthErrorAfterSend,
-    AdapterUnknownOutcome,
-    NoActiveCredential,
-)
-from services.live_request_queue_v2 import LiveRequestQueueV2
-from services.live_request_worker_v2 import LiveRequestWorkerV2
 
-from services.live_order_state_service_v2 import LiveOrderStateServiceV2
+# Service imports are pushed inside each test function body so a missing
+# implementation surfaces as an ImportError raised **from the test**, not as a
+# module-load collection error that halts the whole suite.
 
 
 class _Adapter:
@@ -51,6 +46,11 @@ async def test_queued_order_is_placed_by_the_worker_with_limits_applied():
     the member's `live_limits:{user_id}` lock, and the adapter is called exactly
     once. The queue row ends `done` and `live_order_id` points at the order row.
     """
+    from services.live_request_queue_v2 import LiveRequestQueueV2
+    from services.live_request_worker_v2 import LiveRequestWorkerV2
+
+    from services.live_order_state_service_v2 import LiveOrderStateServiceV2
+
     db = FakeDB()
     queue = LiveRequestQueueV2(db)
     # LiveOrderStateServiceV2 is instantiated to assert its imports resolve;
@@ -78,6 +78,10 @@ async def test_queued_order_rejected_on_held_auth_error():
     when the breaker is holding; the held-path `NoActiveCredential` from the
     concurrent sweep is caught and surfaced as `reason_code=no_active_credential`.
     """
+    from services.adapter_errors import AdapterAuthErrorAfterSend
+    from services.live_request_queue_v2 import LiveRequestQueueV2
+    from services.live_request_worker_v2 import LiveRequestWorkerV2
+
     async def impl(*a, **k):
         raise AdapterAuthErrorAfterSend("bad creds post-send")
 
@@ -105,6 +109,10 @@ async def test_no_active_credential_rejects_with_zero_adapter_calls():
     """CredentialLoaderV2.adapter_for raises NoActiveCredential: state=failed,
     reason_code=no_active_credential, zero adapter calls.
     """
+    from services.adapter_errors import NoActiveCredential
+    from services.live_request_queue_v2 import LiveRequestQueueV2
+    from services.live_request_worker_v2 import LiveRequestWorkerV2
+
     async def no_cred(user_id):
         raise NoActiveCredential(user_id)
 
@@ -129,6 +137,10 @@ async def test_create_order_never_retried():
     """The worker calls create_order exactly once per request; a TimeoutError
     or any adapter exception is the final outcome. No retry at any layer.
     """
+    from services.adapter_errors import AdapterUnknownOutcome
+    from services.live_request_queue_v2 import LiveRequestQueueV2
+    from services.live_request_worker_v2 import LiveRequestWorkerV2
+
     async def always_timeout(*a, **k):
         raise AdapterUnknownOutcome("adapter timed out after send")
 
@@ -154,6 +166,9 @@ async def test_live_order_refused_when_adapter_has_no_name():
     """Check 5: CredentialLoaderV2.adapter_for returns an adapter with an empty
     adapter_name: state=failed, reason_code=adapter_name_missing, zero calls.
     """
+    from services.live_request_queue_v2 import LiveRequestQueueV2
+    from services.live_request_worker_v2 import LiveRequestWorkerV2
+
     db = FakeDB()
     queue = LiveRequestQueueV2(db)
     adapter = _Adapter(name="")
@@ -177,6 +192,9 @@ async def test_member_live_order_refused_when_kill_switch_on(monkeypatch):
     """Check 2 at worker level: kill switch ON fails the request with
     reason_code=kill_switch_on and zero adapter calls.
     """
+    from services.live_request_queue_v2 import LiveRequestQueueV2
+    from services.live_request_worker_v2 import LiveRequestWorkerV2
+
     monkeypatch.setenv("COINBASE_LIVE_ORDER_KILL_SWITCH", "true")
 
     db = FakeDB()
@@ -207,6 +225,9 @@ async def test_halt_rechecked_at_claim(scope, halt_filter):
     (not only at enqueue). A halt set between enqueue and claim fails the
     request before any adapter call.
     """
+    from services.live_request_queue_v2 import LiveRequestQueueV2
+    from services.live_request_worker_v2 import LiveRequestWorkerV2
+
     db = FakeDB()
     queue = LiveRequestQueueV2(db)
     adapter = _Adapter()
@@ -231,6 +252,9 @@ async def test_worker_refuses_create_order_when_lease_budget_insufficient(monkey
     """Lease remaining < LIVE_ORDER_TIMEOUT_SECONDS + 10 s: worker fails the
     request `lease_budget_exhausted`, zero adapter calls, no create_order.
     """
+    from services.live_request_queue_v2 import LiveRequestQueueV2
+    from services.live_request_worker_v2 import LiveRequestWorkerV2
+
     monkeypatch.setenv("LIVE_ORDER_TIMEOUT_SECONDS", "30")
 
     db = FakeDB()
@@ -263,7 +287,12 @@ async def test_crash_between_order_row_and_approved_never_requeues():
     create_order on the exchange, zero double send. The pre-APPROVED orphan
     sweep then flips the order to FAILED/abandoned_before_send.
     """
-    from services.live_order_state_service_v2 import LiveOrderIdAlreadyExists
+    from services.live_request_queue_v2 import LiveRequestQueueV2
+
+    from services.live_order_state_service_v2 import (
+        LiveOrderIdAlreadyExists,
+        LiveOrderStateServiceV2,
+    )
 
     db = FakeDB()
     queue = LiveRequestQueueV2(db)
