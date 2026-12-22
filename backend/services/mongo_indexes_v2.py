@@ -149,5 +149,10 @@ class MongoIndexServiceV2:
         await create(self.db.auth_failures, [("email", 1), ("created_at", -1)], name="auth_failures_email_created")
         await drop(self.db.auth_failures, "auth_failures_ttl")
         await create(self.db.auth_failures, [("created_at_ts", 1)], expireAfterSeconds=3600, name="auth_failures_ttl_ts")
+        # M3 Batch D: per-member live-request queue. The unique index on (user_id, idempotency_key) is the
+        # enqueue-side dedupe; the claim-scan and poll indexes support the worker and the poll endpoint.
+        await create(self.db.live_requests, [("user_id", 1), ("idempotency_key", 1)], unique=True, name="uniq_live_request_idempotency")
+        await create(self.db.live_requests, [("state", 1), ("lease_until", 1)], name="live_requests_claim_scan")
+        await create(self.db.live_requests, [("user_id", 1), ("id", 1)], name="live_requests_poll")
 
         return {"status": "ok" if not errors else "degraded", "created_or_verified": created, "dropped": dropped, "errors": errors}
