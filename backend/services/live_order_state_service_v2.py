@@ -6,9 +6,22 @@ from datetime import UTC, datetime
 from enum import Enum
 from typing import Any
 
+from pymongo.errors import DuplicateKeyError
+
 
 class LiveOrderStateError(RuntimeError):
     pass
+
+
+class LiveOrderIdAlreadyExists(LiveOrderStateError):
+    """create_order was called with an order_id that already has a transition.
+
+    Raised before any adapter call or further write. The queue worker and the
+    orphan sweep both call create_order with the queue's pre-allocated
+    live_order_id; whoever loses the race sees this and aborts without sending.
+    Detection rides on the existing unique (order_id, sequence) index on
+    live_order_transitions -- no new index, no second code path.
+    """
 
 
 class LiveOrderState(str, Enum):
@@ -115,8 +128,11 @@ class LiveOrderStateServiceV2:
         client_order_id: str | None = None,
         request_id: str = "",
         metadata: dict[str, Any] | None = None,
+        order_id: str | None = None,
     ) -> dict[str, Any]:
-        order_id = self.new_order_id()
+        # The queue pre-allocates live_order_id inside its claim CAS so the member's crash window carries a
+        # stable id across the retry. If the caller hands one in, use it; otherwise mint a fresh one here.
+        order_id = order_id or self.new_order_id()
         payload = {
             "order_id": order_id,
             "user_id": user_id,
@@ -138,7 +154,13 @@ class LiveOrderStateServiceV2:
         payload_hash = self.sha256_payload(payload)
         transition_hash = hashlib.sha256(f"GENESIS:{payload_hash}".encode()).hexdigest()
         record = {**payload, "previous_hash": "GENESIS", "payload_hash": payload_hash, "transition_hash": transition_hash}
-        await self.db.live_order_transitions.insert_one(dict(record))  # copy: insert_one adds an ObjectId _id that breaks JSON responses
+        try:
+            await self.db.live_order_transitions.insert_one(dict(record))  # copy: insert_one adds an ObjectId _id that breaks JSON responses
+        except DuplicateKeyError as exc:
+            # The unique (order_id, sequence) index refused the insert because sequence=1 already exists for
+            # this order_id. Whoever wrote the first genesis transition wins; the slow caller aborts here
+            # before any adapter call or further write.
+            raise LiveOrderIdAlreadyExists(f"live order {order_id} already exists") from exc
         return record
 
     async def transition(
