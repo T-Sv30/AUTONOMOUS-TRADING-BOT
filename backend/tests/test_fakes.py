@@ -208,3 +208,11 @@ async def test_equality_against_an_array_field_matches_any_element():
     await db.users.insert_one({"id": "b", "roles": ["member"]})
     assert [d["id"] for d in await db.users.find({"roles": "admin"}).to_list(10)] == ["a"]
     assert await db.users.count_documents({"roles": ["member"]}) == 1
+
+
+async def test_find_cursor_supports_async_for():
+    db = FakeDB()
+    await db.items.insert_one({"id": "b", "n": 2})
+    await db.items.insert_one({"id": "a", "n": 1})
+    seen = [doc["id"] async for doc in db.items.find({}).sort("n", 1)]
+    assert seen == ["a", "b"]

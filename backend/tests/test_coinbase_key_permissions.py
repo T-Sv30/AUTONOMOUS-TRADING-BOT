@@ -6,6 +6,7 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
+import services.exchange_key_permissions_v2 as permissions_module
 from services.exchange_key_permissions_v2 import CoinbaseAdvancedKeyChecker, KeyCheckError, KeyPermissions
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -140,3 +141,43 @@ async def test_bad_key_name_is_refused_before_any_request():
     with pytest.raises(KeyCheckError, match="CDP key name"):
         await checker.check("plain-api-key", EC_PEM)
     assert calls == []
+
+
+# M3 task 5: a failure is either the key's own fault (KeyRejected) or the exchange's (KeyCheckUnavailable).
+# Both stay KeyCheckError subclasses, so M2's connect path is unchanged.
+
+@pytest.mark.parametrize("status", [401, 403])
+async def test_coinbase_auth_refusal_raises_key_rejected(status):
+    with pytest.raises(permissions_module.KeyRejected) as info:
+        await run({"message": "Unauthorized"}, status=status)
+    assert isinstance(info.value, KeyCheckError)
+    assert not isinstance(info.value, permissions_module.KeyCheckUnavailable)
+    assert "Unauthorized" not in str(info.value)
+
+
+async def test_coinbase_bad_key_format_raises_key_rejected():
+    with pytest.raises(permissions_module.KeyRejected):
+        await run(_fixture("trade"), key="plain-api-key")
+    with pytest.raises(permissions_module.KeyRejected):
+        await run(_fixture("trade"), secret="not a pem")
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"raises": TimeoutError()},
+        {"status": 500, "body": {"message": "boom"}},
+        {"status": 503, "body": None},
+        {"status": 429, "body": {"message": "rate limited"}},
+        {"body": ValueError(EC_PEM)},
+        {"body": ["not", "a", "dict"]},
+        {"body": {"can_view": True, "can_trade": True}},
+    ],
+)
+async def test_coinbase_exchange_fault_raises_key_check_unavailable(kwargs):
+    with pytest.raises(permissions_module.KeyCheckUnavailable) as info:
+        await run(**kwargs)
+    assert isinstance(info.value, KeyCheckError)
+    assert not isinstance(info.value, permissions_module.KeyRejected)
+    assert "PRIVATE KEY" not in str(info.value) and "boom" not in str(info.value)
+    assert info.value.__cause__ is None and info.value.__suppress_context__

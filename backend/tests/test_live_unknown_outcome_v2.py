@@ -1,6 +1,7 @@
 """P0-8: a live order whose outcome is unknown is recorded, halted and resolved, never retried blind."""
 
-from datetime import UTC, datetime
+import logging
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fakes import FakeDB
@@ -113,6 +114,8 @@ BAD_GATEWAY = FakeResponse(502, "<html><body>502 Bad Gateway</body></html>")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", [TIMEOUT, BAD_GATEWAY], ids=["timeout", "502_html"])
 async def test_unknown_outcome_is_recorded_halted_and_blocks_the_next_order(monkeypatch, outcome):
+    # Room for a second open order, so the halt and pre-submit check are what stop it (the live limits would too).
+    monkeypatch.setenv("LIVE_MAX_OPEN_ORDERS", "5")
     exchange = FakeExchange(post_outcome=outcome)
     fake_db, service = build_service(monkeypatch, exchange)
 
@@ -189,7 +192,14 @@ async def test_resolve_finds_a_filled_order_by_client_oid_and_releases_the_halt(
 async def test_resolve_marks_an_order_the_exchange_never_saw_as_failed(monkeypatch):
     exchange, fake_db, service, order_id = await unknown_order(monkeypatch, FakeResponse(404, {"message": "NotFound"}))
 
-    resolved = await service.resolve_unknown(USER, order_id)
+    # M3 task 7: a fresh order may not be listed yet, so "not found" fails it only 15 minutes after it went unknown.
+    early = await service.resolve_unknown(USER, order_id, now=datetime.now(UTC) + timedelta(minutes=14))
+
+    assert (early["status"], early["resolution"]) == ("submit_unknown", "not_found_yet"), early
+    assert await state_of(fake_db, order_id) == "submit_unknown"
+    assert len(active_user_halts(fake_db)) == 1
+
+    resolved = await service.resolve_unknown(USER, order_id, now=datetime.now(UTC) + timedelta(minutes=16))
 
     assert await state_of(fake_db, order_id) == "failed"
     assert resolved["status"] == "failed"
@@ -221,3 +231,131 @@ async def test_resolve_refuses_another_users_order(monkeypatch):
     assert resolved["status"] == "not_found"
     assert exchange.gets == []
     assert await state_of(fake_db, order_id) == "submit_unknown"
+
+
+# Task 3 carry-over (Batch A gate concern 3): exchange exception text never reaches Mongo, audits, alerts or the
+# response. Only the exception class and a fixed message are stored.
+LEAK = "FAKE-API-SECRET-91b2e4"
+
+
+def assert_no_leak(fake_db, *results):
+    for result in results:
+        assert LEAK not in repr(result)
+    for collection in ("live_order_transitions", "live_order_audits", "alerts", "live_halts", "live_post_submit_reconciliation_requirements"):
+        assert LEAK not in repr(getattr(fake_db, collection).docs), collection
+
+
+@pytest.mark.asyncio
+async def test_unknown_outcome_keeps_exception_text_out_of_mongo_alerts_and_the_response(monkeypatch):
+    exchange = FakeExchange(post_outcome=TimeoutError(f"timed out talking to https://api.example/?secret={LEAK}"))
+    fake_db, service = build_service(monkeypatch, exchange)
+
+    result = await place_buy(fake_db, service)
+
+    assert result["status"] == "submit_unknown", result
+    assert result["error"].startswith("CoinbaseLiveOrderUnknownOutcome")
+    assert_no_leak(fake_db, result)
+
+
+@pytest.mark.asyncio
+async def test_a_rejection_keeps_exception_text_out_of_mongo_and_alerts(monkeypatch):
+    exchange = FakeExchange(post_outcome=FakeResponse(400, {"message": f"invalid signature for key {LEAK}"}))
+    fake_db, service = build_service(monkeypatch, exchange)
+
+    result = await place_buy(fake_db, service)
+    order_id = first_order_id(fake_db)
+
+    assert await state_of(fake_db, order_id) == "rejected", result
+    assert_no_leak(fake_db)
+    rejected = next(doc for doc in fake_db.live_order_transitions.docs if doc["state"] == "rejected")
+    assert rejected["metadata"]["error"].startswith("CoinbaseLiveExecutionError")
+
+
+@pytest.mark.asyncio
+async def test_an_adapter_error_keeps_exception_text_out_of_mongo_and_alerts(monkeypatch):
+    exchange = FakeExchange(post_outcome=None)
+    fake_db, service = build_service(monkeypatch, exchange)
+
+    async def failing_buy(*args, **kwargs):
+        raise CoinbaseLiveExecutionError(f"signing failed with secret {LEAK}")
+
+    monkeypatch.setattr(service.adapter, "place_market_buy", failing_buy)
+
+    result = await place_buy(fake_db, service)
+    order_id = first_order_id(fake_db)
+
+    assert await state_of(fake_db, order_id) == "failed", result
+    assert_no_leak(fake_db)
+    assert any(audit.get("status") == "adapter_error" for audit in fake_db.live_order_audits.docs)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_resolve_lookup_keeps_exception_text_out_of_the_audit_and_the_response(monkeypatch):
+    exchange, fake_db, service, order_id = await unknown_order(monkeypatch, TimeoutError(f"lookup timed out at https://api.example/?secret={LEAK}"))
+
+    resolved = await service.resolve_unknown(USER, order_id)
+
+    assert resolved["resolution"] == "lookup_failed", resolved
+    assert resolved["error"].startswith("CoinbaseLiveExecutionError")
+    assert_no_leak(fake_db, resolved)
+    assert any(audit.get("status") == "resolve_lookup_failed" for audit in fake_db.live_order_audits.docs)
+
+
+def assert_logs_clean(caplog):
+    """Deferred Task 3 M5: the service logs the exception class only, never its text or a traceback that carries it."""
+    assert LEAK not in caplog.text
+    service_records = [record for record in caplog.records if record.name == "services.live_trading_service_v2"]
+    assert service_records, "the service logged nothing for the failure"
+    for record in service_records:
+        assert record.exc_info is None
+        assert LEAK not in record.getMessage()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        TimeoutError(f"timed out talking to https://api.example/?secret={LEAK}"),
+        FakeResponse(400, {"message": f"invalid signature for key {LEAK}"}),
+        FakeResponse(500, {"message": f"internal error for key {LEAK}"}),
+    ],
+    ids=["timeout_unknown", "400_rejected", "500_json_unknown"],
+)
+async def test_order_failures_log_the_exception_class_only(monkeypatch, caplog, outcome):
+    caplog.set_level(logging.DEBUG)
+    exchange = FakeExchange(post_outcome=outcome)
+    fake_db, service = build_service(monkeypatch, exchange)
+
+    # A rejection or an adapter error is re-raised to the route (which redacts it); only the logs are checked here.
+    await place_buy(fake_db, service)
+
+    assert_logs_clean(caplog)
+
+
+@pytest.mark.asyncio
+async def test_an_adapter_error_logs_the_exception_class_only(monkeypatch, caplog):
+    caplog.set_level(logging.DEBUG)
+    exchange = FakeExchange(post_outcome=None)
+    fake_db, service = build_service(monkeypatch, exchange)
+
+    async def failing_buy(*args, **kwargs):
+        raise CoinbaseLiveExecutionError(f"signing failed with secret {LEAK}")
+
+    monkeypatch.setattr(service.adapter, "place_market_buy", failing_buy)
+
+    # A rejection or an adapter error is re-raised to the route (which redacts it); only the logs are checked here.
+    await place_buy(fake_db, service)
+
+    assert_logs_clean(caplog)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_resolve_lookup_logs_the_exception_class_only(monkeypatch, caplog):
+    exchange, fake_db, service, order_id = await unknown_order(monkeypatch, TimeoutError(f"lookup timed out at https://api.example/?secret={LEAK}"))
+    caplog.clear()
+    caplog.set_level(logging.DEBUG)
+
+    resolved = await service.resolve_unknown(USER, order_id)
+
+    assert resolved["resolution"] == "lookup_failed", resolved
+    assert_logs_clean(caplog)

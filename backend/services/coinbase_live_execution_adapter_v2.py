@@ -1,11 +1,15 @@
 import json
 import math
 import os
+from datetime import UTC, datetime
 from typing import Any
 
 import aiohttp
 
 from services.coinbase_readonly_adapter_v2 import CoinbaseReadonlyAdapterV2, CoinbaseReadonlyError
+from services.env_numbers_v2 import LIVE_ORDER_TIMEOUT_MAX_SECONDS
+from services.exchange_adapter_v2 import ExchangeFill, OrderResult
+from services.live_fill_recorder_v2 import symbol_currencies
 from services.settings_v2 import parse_kill_switch
 
 DEFAULT_LIVE_ORDER_TIMEOUT_SECONDS = 10.0
@@ -52,7 +56,10 @@ class CoinbaseLiveExecutionAdapterV2(CoinbaseReadonlyAdapterV2):
             value = float(os.getenv("LIVE_ORDER_TIMEOUT_SECONDS", str(DEFAULT_LIVE_ORDER_TIMEOUT_SECONDS)))
         except ValueError:
             return DEFAULT_LIVE_ORDER_TIMEOUT_SECONDS
-        return value if math.isfinite(value) and value > 0 else DEFAULT_LIVE_ORDER_TIMEOUT_SECONDS
+        if not math.isfinite(value) or value <= 0:
+            return DEFAULT_LIVE_ORDER_TIMEOUT_SECONDS
+        # Never past the cap settings load enforces: the live_limits lock must outlive the request.
+        return min(value, float(LIVE_ORDER_TIMEOUT_MAX_SECONDS))
 
     async def _post_private(self, request_path: str, payload: dict[str, Any]) -> Any:
         self.assert_live_orders_not_killed()
@@ -96,6 +103,94 @@ class CoinbaseLiveExecutionAdapterV2(CoinbaseReadonlyAdapterV2):
         if not isinstance(data, dict):
             raise CoinbaseLiveExecutionError(f"Coinbase order lookup for client_oid {client_oid} returned a malformed body")
         return data
+
+    async def fetch_order_by_client_id(self, client_order_id: str, symbol: str) -> OrderResult | None:
+        """The ExchangeAdapter lookup, over get_order_by_client_oid. Never places anything.
+
+        None exactly where get_order_by_client_oid returns None (HTTP 404: the exchange has no such order). Every
+        other failure raises CoinbaseLiveExecutionError, as get_order_by_client_oid does, and so does an answer that
+        cannot be read as this order.
+        """
+        data = await self.get_order_by_client_oid(client_order_id)
+        if data is None:
+            return None
+        return self.order_result(data, symbol=symbol, client_order_id=client_order_id)
+
+    async def fetch_balances(self) -> dict[str, float]:
+        """The ExchangeAdapter balance read, over get_accounts (GET /accounts). Read-only; never places anything.
+
+        Total balance (available plus hold) per currency of the operator's one shared account. Currencies with no
+        balance are left out, as get_accounts leaves them out. Failures raise as get_accounts raises them.
+        """
+        totals: dict[str, float] = {}
+        for account in await self.get_accounts():
+            currency = str(account.get("currency") or "").upper()
+            if not currency:
+                raise CoinbaseLiveExecutionError("Coinbase accounts listed a balance without its currency")
+            balance = float(account.get("balance") or 0.0)
+            if not math.isfinite(balance):
+                raise CoinbaseLiveExecutionError("Coinbase accounts listed a non-finite balance")
+            totals[currency] = totals.get(currency, 0.0) + balance
+        return totals
+
+    @classmethod
+    def order_result(cls, data: dict[str, Any], *, symbol: str, client_order_id: str) -> OrderResult:
+        """An OrderResult from a Coinbase Exchange order, with today's normalize_order_response status mapping.
+
+        Coinbase Exchange reports no per-trade ids here, so a final order with a fill carries one fill for its whole
+        cumulative size, under trade id "order:<exchange order id>": the same identity the order path books under.
+        Errors name the problem only, never the exchange's text.
+        """
+        side = str(data.get("side") or "").upper()
+        if side not in ("BUY", "SELL"):
+            raise CoinbaseLiveExecutionError("Coinbase order lookup returned an order without a buy or sell side")
+        product = data.get("product_id")
+        if product and str(product).upper() != str(symbol).upper():
+            raise CoinbaseLiveExecutionError("Coinbase order lookup returned an order of another product")
+        reported = data.get("client_oid")
+        if reported and reported != client_order_id:
+            raise CoinbaseLiveExecutionError("Coinbase order lookup returned an order with another client order id")
+        order_id = str(data.get("id") or "")
+        if not order_id:
+            raise CoinbaseLiveExecutionError("Coinbase order lookup returned an order without an id")
+        normalized = cls.normalize_order_response(data, symbol=symbol, side=side, requested={"client_order_id": client_order_id})
+        filled = float(normalized["base_units"])
+        cost = float(normalized["notional_usd"])
+        fee = float(normalized["fee_usd"])
+        if not all(math.isfinite(value) and value >= 0 for value in (filled, cost, fee)):
+            raise CoinbaseLiveExecutionError("Coinbase order lookup returned a negative or non-finite size, value or fee")
+        # A failed order placed nothing, like a rejected one. Anything not final stays open: never guessed final.
+        status = {"filled": "filled", "canceled": "canceled", "rejected": "rejected", "failed": "rejected"}.get(normalized["status"])
+        if status is None:
+            status = "partially_filled" if filled > 0 else "open"
+        fills: list[ExchangeFill] = []
+        if status in ("filled", "canceled") and filled > 0:
+            if cost <= 0:
+                raise CoinbaseLiveExecutionError("Coinbase order lookup returned a filled order without its executed value")
+            fills.append(
+                ExchangeFill(
+                    exchange=cls.adapter_name,
+                    trade_id=f"order:{order_id}",
+                    order_id=order_id,
+                    client_order_id=client_order_id,
+                    symbol=symbol,
+                    side=side,
+                    price=cost / filled,
+                    base_units=filled,
+                    quote_cost=cost,
+                    fee_amount=fee,
+                    fee_currency=symbol_currencies(symbol)[1],
+                    filled_at=str(data.get("done_at") or datetime.now(UTC).isoformat()),
+                )
+            )
+        return OrderResult(
+            order_id=order_id,
+            client_order_id=client_order_id,
+            status=status,
+            filled_base=filled,
+            average_price=cost / filled if filled > 0 and cost > 0 else None,
+            fills=fills,
+        )
 
     @staticmethod
     def market_buy_payload(symbol: str, notional_usd: float, client_order_id: str | None = None) -> dict[str, Any]:

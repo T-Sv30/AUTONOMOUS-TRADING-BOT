@@ -383,6 +383,8 @@ async def test_single_non_dry_run_order_with_fresh_reconciliation_reaches_the_ad
 
 @pytest.mark.asyncio
 async def test_older_submit_unknown_order_still_blocks_a_new_order(monkeypatch):
+    # Room for a second open order, so the pre-submit check is what stops it (the live limits would too).
+    monkeypatch.setenv("LIVE_MAX_OPEN_ORDERS", "5")
     fake_db = FakeDB()
     adapter = SpyLiveAdapter()
     service = open_service(monkeypatch, fake_db, adapter)

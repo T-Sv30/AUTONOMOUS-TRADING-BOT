@@ -7,7 +7,7 @@ from urllib.parse import urlparse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from services.client_ip_v2 import parse_trusted_proxies
-from services.env_numbers_v2 import env_number
+from services.env_numbers_v2 import LIVE_ORDER_TIMEOUT_MAX_SECONDS, env_number
 from services.market_data_service import resolve_market_data_source
 
 logger = logging.getLogger(__name__)
@@ -135,8 +135,20 @@ class SettingsV2(BaseModel):
     sim_spread_bps: float = Field(default=2.0, ge=0, le=100)
     paper_extra_slippage_bps: float = Field(default=0.0, ge=0, le=100)
     paper_fallback_spread_bps: float = Field(default=2.0, ge=0, le=100)
-    live_order_timeout_seconds: float = Field(default=10.0, ge=1, le=60)
+    live_order_timeout_seconds: float = Field(default=10.0, ge=1, le=LIVE_ORDER_TIMEOUT_MAX_SECONDS)
     risk_metrics_retention_days: int = Field(default=30, ge=1, le=3650)
+    # Operator caps on the cumulative live limits (services/live_limits_v2.py).
+    live_max_daily_loss_usd: float = Field(default=10.0, ge=0.01, le=10000)
+    live_max_daily_notional_usd: float = Field(default=50.0, ge=1, le=100000)
+    live_max_open_exposure_usd: float = Field(default=50.0, ge=1, le=100000)
+    live_max_orders_per_day: int = Field(default=20, ge=1, le=1000)
+    live_max_open_orders: int = Field(default=1, ge=1, le=20)
+    # M3 task 10a: per-member live-request queue plumbing. Lease must outlive the whole pre-send + post-send +
+    # booking budget, so settings load refuses anything below 90 s. Approved-orphan sweep and the resolver-startup
+    # budget bound the sweeper loops.
+    live_request_lease_seconds: int = Field(default=90, ge=90, le=3600)
+    approved_orphan_seconds: int = Field(default=120, ge=1, le=3600)
+    resolver_startup_budget_seconds: int = Field(default=120, ge=1, le=3600)
 
     @staticmethod
     def env_bool(name: str, default: bool = False) -> bool:
@@ -194,6 +206,14 @@ class SettingsV2(BaseModel):
             paper_fallback_spread_bps=env_number("PAPER_FALLBACK_SPREAD_BPS"),
             live_order_timeout_seconds=env_number("LIVE_ORDER_TIMEOUT_SECONDS"),
             risk_metrics_retention_days=env_number("RISK_METRICS_RETENTION_DAYS"),
+            live_max_daily_loss_usd=env_number("LIVE_MAX_DAILY_LOSS_USD"),
+            live_max_daily_notional_usd=env_number("LIVE_MAX_DAILY_NOTIONAL_USD"),
+            live_max_open_exposure_usd=env_number("LIVE_MAX_OPEN_EXPOSURE_USD"),
+            live_max_orders_per_day=env_number("LIVE_MAX_ORDERS_PER_DAY"),
+            live_max_open_orders=env_number("LIVE_MAX_OPEN_ORDERS"),
+            live_request_lease_seconds=env_number("LIVE_REQUEST_LEASE_SECONDS"),
+            approved_orphan_seconds=env_number("APPROVED_ORPHAN_SECONDS"),
+            resolver_startup_budget_seconds=env_number("RESOLVER_STARTUP_BUDGET_SECONDS"),
         )
 
     @field_validator("trusted_proxy_ips")
@@ -296,6 +316,11 @@ class SettingsV2(BaseModel):
                 "execution_adapter": self.live_execution_adapter,
                 "allowed_symbols": self.live_allowed_symbols,
                 "max_order_notional_usd": self.live_max_order_notional_usd,
+                "max_daily_loss_usd": self.live_max_daily_loss_usd,
+                "max_daily_notional_usd": self.live_max_daily_notional_usd,
+                "max_open_exposure_usd": self.live_max_open_exposure_usd,
+                "max_orders_per_day": self.live_max_orders_per_day,
+                "max_open_orders": self.live_max_open_orders,
                 "manual_approval_required": self.live_manual_approval_required,
                 "approval_token": self.secret_report(self.live_approval_token),
                 "coinbase_live_order_kill_switch": self.coinbase_live_order_kill_switch,

@@ -119,6 +119,20 @@ TRADING_MODE=paper
 MARKET_DATA_SOURCE=live
 ```
 
+## Live limits
+
+Every non-dry-run live order passes the per-order checks (`LIVE_MAX_ORDER_NOTIONAL_USD`, symbol allowlist) and then the cumulative live limits. The operator sets each cap; a member may store a lower value through `POST /api/bot-config` (`live_max_daily_loss_usd`, `live_max_daily_notional_usd`, `live_max_open_exposure_usd`, `live_max_orders_per_day`, `live_max_open_orders`). A value above the cap is refused with 400, and a stored value above the cap is clamped to it.
+
+| Variable | Type | Default | Range | Limit |
+| --- | --- | --- | --- | --- |
+| `LIVE_MAX_DAILY_LOSS_USD` | float | 10 | 0.01–10000 | Live book loss since 00:00 UTC: realized P&L of today's fills, today's quote-currency buy fees, and the unrealized P&L of open live positions marked at the exchange's bid. Reaching it refuses orders. |
+| `LIVE_MAX_DAILY_NOTIONAL_USD` | float | 50 | 1–100000 | Today's filled notional, plus open orders that may still fill, plus the new order. |
+| `LIVE_MAX_OPEN_EXPOSURE_USD` | float | 50 | 1–100000 | Cost basis of open live positions, plus pending buys, plus the new buy. Sells do not add to it. |
+| `LIVE_MAX_ORDERS_PER_DAY` | int | 20 | 1–1000 | Live orders created since 00:00 UTC, whatever their outcome. Dry-run previews do not count. |
+| `LIVE_MAX_OPEN_ORDERS` | int | 1 | 1–20 | Live orders not in a terminal state, `submit_unknown` included. |
+
+A daily loss breach also halts the member's live orders until the next 00:00 UTC (an admin may release the halt earlier). Any breach writes a `live_limit_breached` audit row and alert. If the limits cannot be computed (a database error, no usable bid for an open position, or a filled live order missing from the live ledger), the order is refused with `usage_unavailable`. Orders of one member are limit-checked one at a time under the `live_limits:<user_id>` execution lock, held until the order is submitted or fails and expiring after 60 seconds.
+
 ## Credential vault
 
 Member exchange API keys are stored envelope-encrypted (a per-record Fernet key wrapped with RSA-OAEP). Generate a 3072-bit key pair from `backend/` with `python -m scripts.generate_credential_keys`; it prints two lines.

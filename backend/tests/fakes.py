@@ -130,6 +130,14 @@ class FakeCursor:
     async def to_list(self, limit: int | None = None):
         return self.docs[:limit] if limit else list(self.docs)
 
+    def __aiter__(self):
+        # Motor cursors support ``async for``; iterate over a snapshot of the matched documents.
+        return self._iterate()
+
+    async def _iterate(self):
+        for doc in list(self.docs):
+            yield doc
+
 
 class FakeCollection:
     def __init__(self):

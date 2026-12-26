@@ -1,0 +1,236 @@
+{
+  "_about": "Unified responses of ccxt 4.5.95 methods for ccxt exchange 'kraken', replayed by tests/test_ccxt_adapter.py through a fake exchange object. Shaped from the response examples and parse_order / parse_trade code in ccxt/async_support/kraken.py of ccxt 4.5.95; ids, amounts and times are made up. No live exchange was called.",
+  "ccxt_version": "4.5.95",
+  "ccxt_exchange_id": "kraken",
+  "adapter_exchange_id": "kraken",
+  "client_order_id_field": "cl_ord_id",
+  "client_order_id_field_source": "ccxt 4.5.95 kraken.create_order sends extend(order_request(...)[0], params) to private AddOrder; order_request maps the unified clientOrderId to request['cl_ord_id'] and a cl_ord_id param passes through as is; parse_order reads cl_ord_id back as clientOrderId. Lookup: fetch_open_orders / fetch_closed_orders send cl_ord_id, which OpenOrders / ClosedOrders filter on server-side.",
+  "request": {
+    "symbol": "BTC-USD",
+    "side": "BUY",
+    "quote_usd": 25.0,
+    "client_order_id": "m3-kraken-buy-1"
+  },
+  "expected": {
+    "order_id": "OQCLML-BW3P3-BUCMW1",
+    "status": "filled",
+    "filled_base": 0.000497,
+    "average_price": 50000.0,
+    "trade_ids": [
+      "TCCCTY-WE2O6-P3NB31",
+      "TCCCTY-WE2O6-P3NB32"
+    ]
+  },
+  "responses": {
+    "load_markets": {
+      "BTC/USD": {
+        "id": "XXBTZUSD",
+        "symbol": "BTC/USD",
+        "base": "BTC",
+        "quote": "USD",
+        "spot": true
+      }
+    },
+    "create_order": {
+      "id": "OQCLML-BW3P3-BUCMW1",
+      "clientOrderId": null,
+      "symbol": "BTC/USD",
+      "type": "market",
+      "side": "buy",
+      "status": null,
+      "amount": null,
+      "filled": null,
+      "average": null,
+      "fee": null,
+      "trades": [],
+      "info": {
+        "descr": {
+          "order": "buy 25.00000000 XBTUSD @ market"
+        },
+        "txid": [
+          "OQCLML-BW3P3-BUCMW1"
+        ],
+        "usingCost": true
+      }
+    },
+    "fetch_order": {
+      "id": "OQCLML-BW3P3-BUCMW1",
+      "clientOrderId": "m3-kraken-buy-1",
+      "symbol": "BTC/USD",
+      "type": "market",
+      "side": "buy",
+      "status": "closed",
+      "amount": null,
+      "filled": 0.000497,
+      "remaining": null,
+      "average": 50000.0,
+      "cost": 24.85,
+      "fee": {
+        "cost": 0.1491,
+        "currency": "USD"
+      },
+      "trades": [],
+      "timestamp": 1796364000050,
+      "datetime": "2026-12-04T06:00:00.050Z",
+      "info": {
+        "refid": null,
+        "userref": 0,
+        "cl_ord_id": "m3-kraken-buy-1",
+        "status": "closed",
+        "opentm": 1796364000.05,
+        "descr": {
+          "pair": "XBTUSD",
+          "type": "buy",
+          "ordertype": "market",
+          "price": "0",
+          "price2": "0",
+          "leverage": "none",
+          "order": "buy 25.00000000 XBTUSD @ market"
+        },
+        "vol": "25.00000000",
+        "vol_exec": "0.00049700",
+        "cost": "24.85000",
+        "fee": "0.14910",
+        "price": "50000.0",
+        "oflags": "fciq,viqc"
+      }
+    },
+    "fetch_my_trades": [
+      {
+        "id": "TCCCTY-WE2O6-P3NB31",
+        "order": "OQCLML-BW3P3-BUCMW1",
+        "symbol": "BTC/USD",
+        "type": "market",
+        "side": "buy",
+        "takerOrMaker": "taker",
+        "price": 50000.0,
+        "amount": 0.0003,
+        "cost": 15.0,
+        "fee": {
+          "cost": 0.09,
+          "currency": "USD"
+        },
+        "timestamp": 1796364000120,
+        "datetime": "2026-12-04T06:00:00.120Z",
+        "info": {
+          "ordertxid": "OQCLML-BW3P3-BUCMW1",
+          "pair": "XXBTZUSD",
+          "time": 1796364000.12,
+          "type": "buy",
+          "ordertype": "market",
+          "price": "50000.0",
+          "cost": "15.00000",
+          "fee": "0.09000",
+          "vol": "0.00030000",
+          "margin": "0.00000",
+          "misc": ""
+        }
+      },
+      {
+        "id": "TCCCTY-WE2O6-P3NB32",
+        "order": "OQCLML-BW3P3-BUCMW1",
+        "symbol": "BTC/USD",
+        "type": "market",
+        "side": "buy",
+        "takerOrMaker": "taker",
+        "price": 50000.0,
+        "amount": 0.000197,
+        "cost": 9.85,
+        "fee": {
+          "cost": 0.0591,
+          "currency": "USD"
+        },
+        "timestamp": 1796364000120,
+        "datetime": "2026-12-04T06:00:00.121Z",
+        "info": {
+          "ordertxid": "OQCLML-BW3P3-BUCMW1",
+          "pair": "XXBTZUSD",
+          "time": 1796364000.12,
+          "type": "buy",
+          "ordertype": "market",
+          "price": "50000.0",
+          "cost": "9.85000",
+          "fee": "0.05910",
+          "vol": "0.00019700",
+          "margin": "0.00000",
+          "misc": ""
+        }
+      },
+      {
+        "id": "TCCCTY-WE2O6-P3NB30",
+        "order": "OQCLML-BW3P3-BUCMW0",
+        "symbol": "BTC/USD",
+        "type": "market",
+        "side": "sell",
+        "takerOrMaker": "taker",
+        "price": 49000.0,
+        "amount": 0.001,
+        "cost": 49.0,
+        "fee": {
+          "cost": 0.294,
+          "currency": "USD"
+        },
+        "timestamp": 1796364000120,
+        "datetime": "2026-12-03T22:10:00.000Z",
+        "info": {
+          "ordertxid": "OQCLML-BW3P3-BUCMW0",
+          "pair": "XXBTZUSD",
+          "time": 1796364000.12,
+          "type": "sell",
+          "ordertype": "market",
+          "price": "49000.0",
+          "cost": "49.00000",
+          "fee": "0.29400",
+          "vol": "0.00100000",
+          "margin": "0.00000",
+          "misc": ""
+        }
+      }
+    ],
+    "fetch_open_orders": [],
+    "fetch_closed_orders": [
+      {
+        "id": "OQCLML-BW3P3-BUCMW1",
+        "clientOrderId": "m3-kraken-buy-1",
+        "symbol": "BTC/USD",
+        "type": "market",
+        "side": "buy",
+        "status": "closed",
+        "amount": null,
+        "filled": 0.000497,
+        "remaining": null,
+        "average": 50000.0,
+        "cost": 24.85,
+        "fee": {
+          "cost": 0.1491,
+          "currency": "USD"
+        },
+        "trades": [],
+        "timestamp": 1796364000050,
+        "datetime": "2026-12-04T06:00:00.050Z",
+        "info": {
+          "refid": null,
+          "userref": 0,
+          "cl_ord_id": "m3-kraken-buy-1",
+          "status": "closed",
+          "opentm": 1796364000.05,
+          "descr": {
+            "pair": "XBTUSD",
+            "type": "buy",
+            "ordertype": "market",
+            "price": "0",
+            "price2": "0",
+            "leverage": "none",
+            "order": "buy 25.00000000 XBTUSD @ market"
+          },
+          "vol": "25.00000000",
+          "vol_exec": "0.00049700",
+          "cost": "24.85000",
+          "fee": "0.14910",
+          "price": "50000.0",
+          "oflags": "fciq,viqc"
+        }
+      }
+    ]
+  }
+}

@@ -21,6 +21,7 @@ from auth_core import (
 from services.advanced_risk_manager import AdvancedRiskManager
 from services.api_errors_v2 import error_envelope, request_id_from
 from services.client_ip_v2 import client_ip
+from services.live_limits_v2 import LiveLimits
 from services.market_data_service import MarketDataService
 from services.paper_execution_adapter_v2 import PaperExecutionAdapterV2
 from services.portfolio_service_v2 import FILLED_STATUSES, PortfolioServiceV2
@@ -46,6 +47,12 @@ class BotConfigUpdate(BaseModel):
     max_position_notional: float | None = Field(default=None, ge=5, le=10000)
     cooldown_seconds: int | None = Field(default=None, ge=0, le=86400)
     risk_target_vol: float | None = None
+    # The member's own live limits. Each may only lower the operator's cap (LIVE_MAX_*); a higher value gets 400.
+    live_max_daily_loss_usd: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    live_max_daily_notional_usd: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    live_max_open_exposure_usd: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    live_max_orders_per_day: int | None = Field(default=None, ge=1)
+    live_max_open_orders: int | None = Field(default=None, ge=1)
 
     @field_validator("symbols")
     @classmethod
@@ -139,6 +146,10 @@ async def get_bot_config(current_user: dict = Depends(get_current_user)):
 async def update_bot_config(config_update: BotConfigUpdate, current_user: dict = Depends(get_current_user)):
     user_id = current_user["id"]
     changes = config_update.model_dump(exclude_unset=True, exclude_none=True, exclude={"capital_floor"})
+    above_cap = LiveLimits.above_cap(None, changes)
+    if above_cap:
+        caps = ", ".join(f"{field} may be at most {cap}" for field, cap in sorted(above_cap.items()))
+        raise HTTPException(status_code=400, detail=f"live limits cannot exceed the operator's caps: {caps}")
     previous = await db.bot_configs.find_one({"user_id": user_id}, {"_id": 0}) or {}
     # Only fields whose value differs are recorded; a field never stored before has "from": None.
     recorded = {field: {"from": previous.get(field), "to": value} for field, value in changes.items() if previous.get(field) != value}

@@ -77,6 +77,14 @@ class MongoIndexServiceV2:
         await create(self.db.portfolio_state, [("user_id", 1)], unique=True, name="uniq_portfolio_state_user")
         await create(self.db.ledger_entries, [("user_id", 1), ("created_at", -1)], name="ledger_user_created")
         await create(self.db.ledger_entries, [("entry_id", 1)], unique=True, name="uniq_ledger_entry")
+        # One entry per event of one exchange trade in the live book: a replayed fill is never booked twice.
+        await create(
+            self.db.ledger_entries,
+            [("user_id", 1), ("book", 1), ("exchange", 1), ("trade_id", 1), ("event_type", 1)],
+            unique=True,
+            partialFilterExpression={"book": "live"},
+            name="uniq_live_fill_trade",
+        )
         await create(self.db.reconciliation_reports, [("user_id", 1), ("checked_at", -1)], name="reconciliation_user_checked")
         await create(self.db.live_readonly_reports, [("user_id", 1), ("snapshot.timestamp", -1)], name="live_readonly_user_timestamp")
         await create(self.db.live_readonly_reports, [("user_id", 1), ("checked_at", -1)], name="live_readonly_reports_checked")
@@ -105,6 +113,9 @@ class MongoIndexServiceV2:
         await create(self.db.live_order_transitions, [("transition_hash", 1)], unique=True, sparse=True, name="uniq_live_order_transition_hash")
         await create(self.db.live_post_submit_reconciliation_requirements, [("user_id", 1), ("status", 1), ("created_at", -1)], name="live_post_submit_reconciliation_user_status")
         await create(self.db.live_post_submit_reconciliation_requirements, [("live_order_id", 1)], unique=True, sparse=True, name="uniq_live_post_submit_reconciliation_order")
+        # M3 task 8: the balance-to-ledger reconciler's results and its per-member failed-read counters.
+        await create(self.db.live_balance_reconciliations, [("exchange", 1), ("checked_at", -1)], name="live_balance_reconciliation_exchange_checked")
+        await create(self.db.live_balance_fetch_failures, [("user_id", 1), ("exchange", 1)], unique=True, name="uniq_live_balance_fetch_failure_member")
         await create(self.db.manual_live_pilot_reports, [("user_id", 1), ("generated_at", -1)], name="manual_live_pilot_reports_user_generated")
         await create(self.db.manual_live_pilot_reports, [("user_id", 1), ("live_order_id", 1)], unique=True, name="uniq_manual_live_pilot_report_order")
         await create(self.db.manual_live_pilot_reports, [("report_hash", 1)], unique=True, sparse=True, name="uniq_manual_live_pilot_report_hash")
@@ -129,8 +140,19 @@ class MongoIndexServiceV2:
         await create(self.db.risk_settings_history, [("user_id", 1), ("at", -1)], name="risk_history_user_at")
         await create(self.db.rate_limits, [("expires_at", 1)], expireAfterSeconds=0, name="rate_limits_expiry_ttl")
         await create(self.db.exchange_credentials, [("status", 1), ("created_at", 1)], name="exchange_credentials_status_created")
+        # The worker's re-check sweep: active keys whose last check is older than the interval.
+        await create(self.db.exchange_credentials, [("status", 1), ("checked_at", 1)], name="exchange_credentials_status_checked")
+        await create(self.db.credential_checks, [("credential_id", 1), ("checked_at", -1)], name="credential_checks_credential_checked")
+        await create(self.db.credential_checks, [("user_id", 1), ("checked_at", -1)], name="credential_checks_user_checked")
+        # The auth-finding breaker counts one exchange's checks in a rolling window.
+        await create(self.db.credential_checks, [("exchange", 1), ("checked_at", -1)], name="credential_checks_exchange_checked")
         await create(self.db.auth_failures, [("email", 1), ("created_at", -1)], name="auth_failures_email_created")
         await drop(self.db.auth_failures, "auth_failures_ttl")
         await create(self.db.auth_failures, [("created_at_ts", 1)], expireAfterSeconds=3600, name="auth_failures_ttl_ts")
+        # M3 Batch D: per-member live-request queue. The unique index on (user_id, idempotency_key) is the
+        # enqueue-side dedupe; the claim-scan and poll indexes support the worker and the poll endpoint.
+        await create(self.db.live_requests, [("user_id", 1), ("idempotency_key", 1)], unique=True, name="uniq_live_request_idempotency")
+        await create(self.db.live_requests, [("state", 1), ("lease_until", 1)], name="live_requests_claim_scan")
+        await create(self.db.live_requests, [("user_id", 1), ("id", 1)], name="live_requests_poll")
 
         return {"status": "ok" if not errors else "degraded", "created_or_verified": created, "dropped": dropped, "errors": errors}

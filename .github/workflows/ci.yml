@@ -124,7 +124,25 @@ jobs:
       - name: Bandit security scan
         run: python -m bandit -q -c pyproject.toml -r . -x ./tests
       - name: Dependency audit
-        run: python -m pip_audit -r requirements.txt
+        run: |
+          python -m pip_audit -r requirements.txt \
+            --ignore-vuln PYSEC-2026-4403 \
+            --ignore-vuln PYSEC-2026-4404 \
+            --ignore-vuln PYSEC-2026-4405 \
+            --ignore-vuln PYSEC-2026-4406
+      - name: orjson waiver guards
+        run: |
+          set -euo pipefail
+          review_by=$(grep '^review-by:' ../docs/security/VULN_WAIVERS.md | awk '{print $2}')
+          today=$(date -u +%Y-%m-%d)
+          if [[ "$today" > "$review_by" ]]; then
+            echo "orjson waiver expired on $review_by (today=$today); revisit docs/security/VULN_WAIVERS.md" >&2
+            exit 1
+          fi
+          if grep -R --include='*.py' -nE '^[[:space:]]*(import[[:space:]]+orjson|from[[:space:]]+orjson)' . ; then
+            echo "orjson is directly imported in backend/; the transitive-only waiver no longer applies" >&2
+            exit 1
+          fi
 
   frontend-quality:
     name: Frontend lint, test, and build
