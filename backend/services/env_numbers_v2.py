@@ -40,6 +40,12 @@ NUMERIC_SETTINGS: dict[str, NumericSetting] = {
     "LIVE_MAX_OPEN_EXPOSURE_USD": NumericSetting(float, 50.0, 1, 100000),
     "LIVE_MAX_ORDERS_PER_DAY": NumericSetting(int, 20, 1, 1000),
     "LIVE_MAX_OPEN_ORDERS": NumericSetting(int, 1, 1, 20),
+    # M3 task 10a: per-member live-request queue. The lease must outlive the full pre-send (10 s load_markets) +
+    # post-send (<= 30 s) + fill booking budget, so startup refuses anything below 90 s. The approved-orphan
+    # sweep and the resolver-startup budget are time windows the sweepers run within.
+    "LIVE_REQUEST_LEASE_SECONDS": NumericSetting(int, 90, 90, 3600),
+    "APPROVED_ORPHAN_SECONDS": NumericSetting(int, 120, 1, 3600),
+    "RESOLVER_STARTUP_BUDGET_SECONDS": NumericSetting(int, 120, 1, 3600),
 }
 
 

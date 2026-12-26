@@ -143,6 +143,12 @@ class SettingsV2(BaseModel):
     live_max_open_exposure_usd: float = Field(default=50.0, ge=1, le=100000)
     live_max_orders_per_day: int = Field(default=20, ge=1, le=1000)
     live_max_open_orders: int = Field(default=1, ge=1, le=20)
+    # M3 task 10a: per-member live-request queue plumbing. Lease must outlive the whole pre-send + post-send +
+    # booking budget, so settings load refuses anything below 90 s. Approved-orphan sweep and the resolver-startup
+    # budget bound the sweeper loops.
+    live_request_lease_seconds: int = Field(default=90, ge=90, le=3600)
+    approved_orphan_seconds: int = Field(default=120, ge=1, le=3600)
+    resolver_startup_budget_seconds: int = Field(default=120, ge=1, le=3600)
 
     @staticmethod
     def env_bool(name: str, default: bool = False) -> bool:
@@ -205,6 +211,9 @@ class SettingsV2(BaseModel):
             live_max_open_exposure_usd=env_number("LIVE_MAX_OPEN_EXPOSURE_USD"),
             live_max_orders_per_day=env_number("LIVE_MAX_ORDERS_PER_DAY"),
             live_max_open_orders=env_number("LIVE_MAX_OPEN_ORDERS"),
+            live_request_lease_seconds=env_number("LIVE_REQUEST_LEASE_SECONDS"),
+            approved_orphan_seconds=env_number("APPROVED_ORPHAN_SECONDS"),
+            resolver_startup_budget_seconds=env_number("RESOLVER_STARTUP_BUDGET_SECONDS"),
         )
 
     @field_validator("trusted_proxy_ips")

@@ -5,6 +5,7 @@ else, and close() drops that object. No error, log line or repr of this adapter 
 exchange error text: errors name the operation and the exception class.
 """
 
+import asyncio
 import logging
 import math
 from collections.abc import Awaitable, Callable
@@ -14,6 +15,7 @@ from typing import Any, Literal
 import ccxt.async_support as ccxt_async
 from ccxt.base import errors as ccxt_errors
 
+from services.env_numbers_v2 import LIVE_ORDER_TIMEOUT_MAX_SECONDS, env_number
 from services.exchange_adapter_v2 import (
     AdapterAuthError,
     AdapterAuthErrorAfterSend,
@@ -306,15 +308,23 @@ class CcxtAdapterV2:
         if quote_usd is not None:
             params["cost"] = size  # ccxt sends a quote-sized market buy (Coinbase quote_size, Kraken viqc)
 
+        # Post-send bound: the whole send-and-read-back block runs under one asyncio.timeout so the adapter
+        # cannot outlive the member's 60 s live_limits lock. The bound is the configured LIVE_ORDER_TIMEOUT_SECONDS
+        # clamped to the LIVE_ORDER_TIMEOUT_MAX_SECONDS cap settings load enforces (defence in depth: a value
+        # written to env after startup is still clamped here). TimeoutError raised by asyncio.timeout is caught by
+        # the broad except below and mapped to AdapterUnknownOutcome just like any other post-send failure --
+        # never an outer wait_for, which would raise CancelledError and bypass the mapping.
+        post_send_budget = min(float(env_number("LIVE_ORDER_TIMEOUT_SECONDS")), float(LIVE_ORDER_TIMEOUT_MAX_SECONDS))
         try:
-            created = await exchange.create_order(market, "market", ccxt_side, size, None, params)
-            order_id = str((created or {}).get("id") or "")
-            if not order_id:
-                raise AdapterError("order response carries no order id")
-            # The create responses carry no trades: read the order and its fills back.
-            order = await exchange.fetch_order(order_id, market)
-            trades = await exchange.fetch_my_trades(market, self._since(order))
-            return self._order_result(order, trades, client_order_id=client_order_id)
+            async with asyncio.timeout(post_send_budget):
+                created = await exchange.create_order(market, "market", ccxt_side, size, None, params)
+                order_id = str((created or {}).get("id") or "")
+                if not order_id:
+                    raise AdapterError("order response carries no order id")
+                # The create responses carry no trades: read the order and its fills back.
+                order = await exchange.fetch_order(order_id, market)
+                trades = await exchange.fetch_my_trades(market, self._since(order))
+                return self._order_result(order, trades, client_order_id=client_order_id)
         except Exception as exc:  # noqa: BLE001 - after the send, every failure leaves the outcome unknown
             name = type(exc).__name__
             logger.warning("%s market order %s outcome unknown after send: %s", self.exchange_id, client_order_id, name)
