@@ -69,12 +69,24 @@ class CcxtAdapterV2:
 
     def __init__(
         self,
-        exchange_id: Literal["coinbase_advanced", "kraken"],
-        api_key: str,
-        api_secret: str,
+        exchange_id: Literal["coinbase_advanced", "kraken"] | None = None,
+        api_key: str | None = None,
+        api_secret: str | None = None,
         *,
         exchange_factory: ExchangeFactory | None = None,
+        exchange_client: Any | None = None,
+        exchange_name: str | None = None,
     ):
+        if exchange_client is not None:
+            # Pre-built client form: the queued worker gets the ccxt client from CredentialLoaderV2 and
+            # hands it in. No key or secret ever reaches this object; close() still drops the client.
+            name = exchange_name or exchange_id
+            if name not in SUPPORTED:
+                raise ValueError(f"unsupported exchange {name!r}; supported: {sorted(SUPPORTED)}")
+            self.exchange_id = name
+            self.adapter_name = name
+            self._exchange = exchange_client
+            return
         if exchange_id not in SUPPORTED:
             raise ValueError(f"unsupported exchange {exchange_id!r}; supported: {sorted(SUPPORTED)}")
         if not api_key or not api_secret:
@@ -281,6 +293,7 @@ class CcxtAdapterV2:
         symbol: str,
         side: str,
         *,
+        size: float | None = None,
         quote_usd: float | None = None,
         base_units: float | None = None,
         client_order_id: str,
@@ -295,8 +308,13 @@ class CcxtAdapterV2:
         ccxt_side = self._side(side)
         if not client_order_id:
             raise ValueError("client_order_id is required")
+        if size is not None:
+            # `size` is an alias for base_units the queue worker uses: amount in base currency.
+            if quote_usd is not None or base_units is not None:
+                raise ValueError("use size OR quote_usd/base_units, not both")
+            base_units = size
         if (quote_usd is None) == (base_units is None):
-            raise ValueError("give exactly one of quote_usd and base_units")
+            raise ValueError("give exactly one of size, quote_usd or base_units")
         if quote_usd is not None and ccxt_side != "buy":
             raise ValueError("quote_usd sizes buys only; size a sell in base_units")
         size = _positive(quote_usd if quote_usd is not None else base_units)
